@@ -18,3 +18,4 @@
 ## 3. 前端依赖
 
 - `web/vendor/hls.light.min.js`：hls.js 1.5.x（Apache-2.0），文件头保留原版权声明。
+- `web/liquid-glass.js`：移植自 `zakisheriff/Liquid-Glass`（`@zakisheriff/liquid-glass` v4.0.3，MIT），文件头保留原版权声明。

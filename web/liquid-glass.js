@@ -1653,7 +1653,7 @@
     '.filter-entry-btn', '.filter-back-btn',
     '#wBtnSync', '#wBtnAction',
     '#meBtnRename', '#meBtnSyncHg', '#meBtnUnbindHg', '#meBtnLogout',
-    '.topbar .nav', '.menubtn',
+    '.menubtn',
     '#btnClosePlayer', '#btnTopFull', '#btnPlayerMore', '#btnQuality',
     '#btnReelEpBar', '#reelSlideCurr .rail-btn .rail-ico'
   ].join(',');

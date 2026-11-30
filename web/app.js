@@ -57,7 +57,11 @@
   // 存储键沿用项目既有 hg_ 前缀约定：hg_theme = auto | light | dark
   var THEME_KEY = 'hg_theme';
   var THEME_LABEL = { light: '浅色', dark: '深色', auto: '跟随设备' };
-  var THEME_ICON = { light: '☀️', dark: '🌙', auto: '🖥️' };
+  var THEME_ICON = {
+    light: '<svg class="ui-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+    dark: '<svg class="ui-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a6.5 6.5 0 0 0 11 11z"/></svg>',
+    auto: '<svg class="ui-ico" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12.5" rx="2.2"/><path d="M8.5 20h7M12 16.5V20"/></svg>'
+  };
   var mqLight = (typeof window !== 'undefined' && window.matchMedia) ? window.matchMedia('(prefers-color-scheme: light)') : null;
 
   function themeMode() {
@@ -80,7 +84,7 @@
     var meta = $('metaThemeColor');
     if (meta) meta.setAttribute('content', resolved === 'light' ? '#f5f5f7' : '#000000');
     var icon = $('themeIcon');
-    if (icon) icon.textContent = THEME_ICON[mode];
+    if (icon) icon.innerHTML = THEME_ICON[mode] || THEME_ICON.auto;
     var items = document.querySelectorAll('.themechoice');
     for (var i = 0; i < items.length; i++) {
       var on = items[i].getAttribute('data-theme-mode') === mode;
@@ -896,7 +900,7 @@
       ups.forEach(function (u) { total += (u.added || 0); });
       setFollowBadge(total);
       if (ups.length) {
-        toast('🔔 ' + ups.map(function (u) { return '《' + (u.title || u.id) + '》更新 ' + u.added + ' 集'; }).join('；'));
+        toast('追剧更新：' + ups.map(function (u) { return '《' + (u.title || u.id) + '》更新 ' + u.added + ' 集'; }).join('；'));
         if (!$('followModal').classList.contains('hidden')) renderFollows();
       } else if (force && !silent) {
         toast('追剧暂无更新');
@@ -905,24 +909,30 @@
     }).catch(function () { return []; });
   }
 
+  function setBtnLabel(btn, text) {
+    if (!btn) return;
+    var lbl = btn.querySelector('.btn-lbl');
+    if (lbl) lbl.textContent = text;
+    else btn.textContent = text;
+  }
   function updateDetailActions() {
     var d = state.detail; if (!d || !$('dFav')) return;
     var src = state.viewSource, fav = $('dFav'), fo = $('dFollow');
     var playNow = $('dPlayNow');
     if (playNow) {
       var h = histGet(src, d.id);
-      if (h && h.epIdx >= 0) playNow.textContent = '▶ 继续看 ' + (h.epName || ('第 ' + (h.epIdx + 1) + ' 集'));
-      else playNow.textContent = '▶ 立即播放';
+      if (h && h.epIdx >= 0) setBtnLabel(playNow, '继续看 ' + (h.epName || ('第 ' + (h.epIdx + 1) + ' 集')));
+      else setBtnLabel(playNow, '立即播放');
     }
     if (!state.user) {
-      fav.textContent = '☆ 收藏'; fo.textContent = '🔔 追更';
+      setBtnLabel(fav, '收藏'); setBtnLabel(fo, '追更');
       fav.classList.remove('on'); fo.classList.remove('on');
       if (typeof syncReelOverlay === 'function') syncReelOverlay();
       return;
     }
     var isF = isFav(src, d.id), isW = isFollow(src, d.id);
-    fav.textContent = isF ? '★ 已收藏' : '☆ 收藏'; fav.classList.toggle('on', isF);
-    fo.textContent = isW ? '🔔 追更中' : '🔔 追更'; fo.classList.toggle('on', isW);
+    setBtnLabel(fav, isF ? '已收藏' : '收藏'); fav.classList.toggle('on', isF);
+    setBtnLabel(fo, isW ? '追更中' : '追更'); fo.classList.toggle('on', isW);
     if (typeof syncReelOverlay === 'function') syncReelOverlay();
   }
   function detailItem() {
@@ -1263,7 +1273,14 @@
     var r = document.createElement('div');
     if (item.heat || item.genreTag) {
       r.className = 'crem cheat';
-      r.textContent = (item.heat ? ('🔥 ' + item.heat) : '') + (item.heat && item.genreTag ? ' · ' : '') + (item.genreTag || '');
+      if (item.heat) {
+        var fIco = document.createElement('span');
+        fIco.className = 'heat-ico';
+        fIco.setAttribute('aria-hidden', 'true');
+        fIco.innerHTML = '<svg class="ui-ico" viewBox="0 0 24 24" width="11.5" height="11.5" fill="currentColor"><path d="M12.3 2.2c2.9 3 5.7 5.8 5.7 10a6 6 0 1 1-12 0c0-2.4 1.1-4.5 2.5-6.2.1 1.6 1 2.6 2 3-.2-2.8.6-5.1 1.8-6.8z"/></svg>';
+        r.appendChild(fIco);
+      }
+      r.appendChild(document.createTextNode((item.heat || '') + (item.heat && item.genreTag ? ' · ' : '') + (item.genreTag || '')));
     } else {
       r.className = 'crem';
       r.textContent = item.remarks || '';
@@ -1647,10 +1664,26 @@
   }
 
   function setNav(id) {
-    $('btnHome').classList.toggle('active', id === 'home');
-    if ($('btnFilter')) $('btnFilter').classList.toggle('active', id === 'filter');
-    $('btnRecommend').classList.toggle('active', id === 'recommend');
-    $('btnForYou').classList.toggle('active', id === 'foryou');
+    var topItems = [
+      { el: $('btnHome'), id: 'home' },
+      { el: $('btnFilter'), id: 'filter' },
+      { el: $('btnRecommend'), id: 'recommend' },
+      { el: $('btnForYou'), id: 'foryou' }
+    ];
+    var topIdx = -1;
+    for (var ni = 0; ni < topItems.length; ni++) {
+      var isOn = id === topItems[ni].id;
+      if (isOn) topIdx = ni;
+      if (topItems[ni].el) {
+        topItems[ni].el.classList.toggle('active', isOn);
+        topItems[ni].el.setAttribute('aria-selected', isOn ? 'true' : 'false');
+      }
+    }
+    var topNavEl = $('topNav');
+    if (topNavEl) topNavEl.classList.toggle('lg-nav-idle', topIdx < 0);
+    if (topIdx >= 0 && topNavApi && typeof topNavApi.setIndex === 'function') {
+      topNavApi.setIndex(topIdx, false);
+    }
     var homeTabOn = id === 'home' || id === 'filter' || (!id && state.view === 'home');
     var tabs = [
       { el: $('tabHome'), on: homeTabOn },
@@ -5905,8 +5938,6 @@
     autoBudget = Math.max(0, autoBudget - 1);
     loadMore();
   });
-  $('btnHome').addEventListener('click', function () { loadHome(); });
-  if ($('btnFilter')) $('btnFilter').addEventListener('click', function () { openFilterView(); });
   if ($('btnOpenFilter')) $('btnOpenFilter').addEventListener('click', function () { openFilterView(); });
   if ($('btnFilterBack')) $('btnFilterBack').addEventListener('click', function () {
     setView('home'); setNav('home');
@@ -5922,8 +5953,6 @@
     syncFilterExpandUI();
   });
   if ($('btnFilterMore')) $('btnFilterMore').addEventListener('click', function () { fetchFilterPage(true); });
-  $('btnRecommend').addEventListener('click', function () { loadRecommend(); });
-  $('btnForYou').addEventListener('click', function () { loadForYou(); });
   // P1(#2)：滚动只触发「是否该补页」的判断，不再重置自动补页预算
   // （旧实现 autoChain = 0 让 5 页上限失效，源 hasMore 恒真时能一直翻下去）。
   window.addEventListener('scroll', function () { maybeAutoMore(); maybeFilterMore(); }, { passive: true });
@@ -6335,10 +6364,10 @@
     if ($('btnOpenFilter')) $('btnOpenFilter').classList.add('hidden');
     if ($('grid')) $('grid').textContent = '';
     if ($('btnMore')) $('btnMore').classList.add('hidden');
-    setEmptyState('🍒 请先登录红果账号后观看', {
+    setEmptyState('请先登录红果账号后观看', {
       note: '支持红果短剧 App 扫码登录（多用户独立隔离，90 天自动保活），也可切换到密码登录或注册。',
       retry: function () { openAuth('qr'); },
-      retryText: '📱 红果扫码登录'
+      retryText: '红果扫码登录'
     });
     if (openModal && $('authModal') && $('authModal').classList.contains('hidden')) {
       openAuth('qr');
@@ -6379,8 +6408,8 @@
       if (state.mode === 'recommend' || state.mode === 'foryou') {
         var tabs = [
           { kind: 'home', id: '', name: '剧场' },
-          { kind: 'recommend', id: 'recommend', name: '🔥 推荐' },
-          { kind: 'foryou', id: 'foryou', name: '✨ 猜你喜欢' }
+          { kind: 'recommend', id: 'recommend', name: '推荐' },
+          { kind: 'foryou', id: 'foryou', name: '猜你喜欢' }
         ];
         return { slots: tabs, idx: state.mode === 'recommend' ? 1 : 2 };
       }
@@ -6844,15 +6873,35 @@
   // =========================================================================
   // @zakisheriff/liquid-glass v4.0.3 全站悬浮底栏 + 液态分段控件 + 按钮表面张力特效
   // =========================================================================
+  var topNavApi = null;
   var tabLensApi = null;
   var watchTabsApi = null;
   var watchSrcApi = null;
   var themeSegApi = null;
+  function activateTopNav(idx) {
+    if (idx === 0) loadHome();
+    else if (idx === 1) openFilterView();
+    else if (idx === 2) loadRecommend();
+    else if (idx === 3) loadForYou();
+  }
   function isTabLensBusy() {
     return !!(tabLensApi && typeof tabLensApi.isBusy === 'function' && tabLensApi.isBusy());
   }
   function initTabDroplet() {
     var lg = window.LiquidGlass;
+    var topNavEl = $('topNav');
+    if (topNavEl && lg && typeof lg.mountSegmented === 'function') {
+      topNavApi = lg.mountSegmented(topNavEl, {
+        index: 0,
+        onSelect: activateTopNav,
+      });
+    } else {
+      if ($('btnHome')) $('btnHome').addEventListener('click', function () { loadHome(); });
+      if ($('btnFilter')) $('btnFilter').addEventListener('click', function () { openFilterView(); });
+      if ($('btnRecommend')) $('btnRecommend').addEventListener('click', function () { loadRecommend(); });
+      if ($('btnForYou')) $('btnForYou').addEventListener('click', function () { loadForYou(); });
+    }
+
     var bar = $('tabbar');
     if (bar && lg && typeof lg.mountTabBar === 'function') {
       tabLensApi = lg.mountTabBar(bar, {

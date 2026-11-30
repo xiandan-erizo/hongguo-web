@@ -4557,3 +4557,38 @@ body.player-open .toast{
   }
   .rail-btn .rail-ico{width:42px !important;height:42px !important}
 }
+
+/* =========================================================================
+   桌面顶栏液态水滴分段轨道 + 全站剩余菜单/详情页 SF-Symbol SVG 对齐
+   ========================================================================= */
+.topbar .nav.lg-track--segmented:not([data-lg-copy]){
+  display:inline-grid !important;
+  width:auto !important;
+  flex:0 0 auto;
+  grid-template-columns:repeat(4,minmax(74px,1fr)) !important;
+}
+.topbar .nav.lg-track--segmented > .lg-track__item{
+  font-size:13.5px;
+  padding:0 12px !important;
+}
+.topbar .nav.lg-nav-idle > .lg-track__select{
+  opacity:0 !important;
+}
+.topbar .nav.lg-nav-idle > .lg-track__item{
+  color:var(--muted) !important;
+  font-weight:600 !important;
+}
+@media (max-width:680px){
+  .topbar .nav.lg-track--segmented:not([data-lg-copy]){
+    display:none !important;
+  }
+}
+.menubtn .tb-ico{display:inline-flex;align-items:center}
+.menuitem .mi-lead{display:inline-flex;align-items:center;gap:7px}
+.menuitem > .ui-ico{opacity:.86}
+.dacts .btn,.back.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.dacts .btn .ico-on{display:none}
+.dacts .btn.on .ico-idle{display:none}
+.dacts .btn.on .ico-on{display:inline-block}
+.crem.cheat{display:flex;align-items:center;gap:3.5px}
+.crem.cheat .heat-ico{display:inline-flex;align-items:center;color:var(--accent);opacity:.9}
