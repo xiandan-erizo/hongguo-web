@@ -38,7 +38,7 @@ function normalizeSeeds(input) {
   return out;
 }
 
-export function createRecommend({ catalog, users = null, sources = null, log = console } = {}) {
+export function createRecommend({ catalog, filterCatalog = null, users = null, sources = null, log = console } = {}) {
   const cache = new Map();
 
   function sourceName(id) {
@@ -65,11 +65,44 @@ export function createRecommend({ catalog, users = null, sources = null, log = c
       if (seedKeys.has(k)) return; // 已经看过的剧不再推荐
       let row = scores.get(k);
       if (!row) {
-        row = { item: { id: String(item.id), source: String(item.source || ""), title: str(item.title, 200), cover: str(item.cover, 500), remarks: str(item.remarks, 200), tags: Array.isArray(item.tags) ? item.tags.slice(0, 4) : [] }, points: 0, reasons: {}, top: "popular" };
+        row = {
+          item: {
+            id: String(item.id),
+            source: String(item.source || ""),
+            title: str(item.title, 200),
+            cover: str(item.cover, 500),
+            remarks: str(item.remarks, 200),
+            heat: str(item.heat, 40),
+            genreTag: str(item.genreTag, 40),
+            badge: str(item.badge, 24),
+            tags: Array.isArray(item.tags) ? item.tags.slice(0, 4) : [],
+          },
+          points: 0,
+          reasons: {},
+          top: "popular",
+        };
         scores.set(k, row);
       }
       row.points += points;
       row.reasons[reason] = (row.reasons[reason] || 0) + points;
+    }
+
+    // ---- 0) 红果官方账号个性推荐流（与红果 App 找剧/筛选同源算法） ----
+    let hgPersonalCount = 0;
+    const hgCookie = user && users && typeof users.getHongguoCookie === "function" ? users.getHongguoCookie(user.id) : "";
+    if (filterCatalog && hgCookie) {
+      for (const page of [1, 2]) {
+        try {
+          const r = await withTimeout(filterCatalog.query({}, page, { userId: user.id, cookie: hgCookie }), POOL_TIMEOUT, "红果个性推荐超时");
+          const list = (r && r.items) || [];
+          list.forEach((it, idx) => {
+            const rank = (page - 1) * 18 + idx;
+            const decay = 1 / (1 + rank * 0.05);
+            bump({ ...it, source: "hongguo" }, 2.2 * decay, "hg_personal");
+            hgPersonalCount += 1;
+          });
+        } catch { /* 个性推荐拉取失败时继续由协同/热门池填充 */ }
+      }
     }
 
     // ---- 1) 协同过滤：和我的片单共同出现在别人历史里的剧 ----
@@ -91,18 +124,22 @@ export function createRecommend({ catalog, users = null, sources = null, log = c
       }
     }
 
-    // ---- 2) 热门池（红果推荐池，带真实评分） ----
-    const pool = [];
-    for (const page of [1, 2]) {
-      try {
-        const r = await withTimeout(catalog.recommend(page), POOL_TIMEOUT, "推荐池超时");
-        (r.items || []).forEach((it) => pool.push({ ...it, source: it.source || "hongguo" }));
-      } catch { /* 推荐池拉取失败只影响填充数量 */ }
+    // ---- 2) 热门池（红果 App 推荐池，无 Cookie 或不足时兜底） ----
+    if (scores.size < MAX_ITEMS) {
+      const pool = [];
+      for (const page of [1, 2]) {
+        try {
+          const r = filterCatalog
+            ? await withTimeout(filterCatalog.query({}, page), POOL_TIMEOUT, "推荐池超时")
+            : await withTimeout(catalog.recommend(page), POOL_TIMEOUT, "推荐池超时");
+          (r.items || []).forEach((it) => pool.push({ ...it, source: it.source || "hongguo" }));
+        } catch { /* 推荐池拉取失败只影响填充数量 */ }
+      }
+      pool.forEach((it, index) => {
+        const decay = 1 - index / Math.max(1, pool.length);
+        bump(it, 0.45 * decay, "popular");
+      });
     }
-    pool.forEach((it, index) => {
-      const decay = 1 - index / Math.max(1, pool.length);
-      bump(it, 0.45 * decay, "popular");
-    });
 
     // ---- 3) 内容相似：从种子所在源的首页找同题材 ----
     if (seeds.length) {
@@ -122,14 +159,14 @@ export function createRecommend({ catalog, users = null, sources = null, log = c
     }
 
     // ---- 排序 + 组装 ----
-    const REASON_TEXT = { collab: "同好也在看", similar: "相似内容", popular: "热门" };
+    const REASON_TEXT = { hg_personal: "红果个性推荐", collab: "同好也在看", similar: "相似内容", popular: "热门" };
     const rows = [...scores.values()].sort((a, b) => {
       if (b.points !== a.points) return b.points - a.points;
       const ax = titleKey(a.item.title) + "|" + keyOf(a.item);
       const bx = titleKey(b.item.title) + "|" + keyOf(b.item);
       return ax < bx ? -1 : ax > bx ? 1 : 0;
     });
-    const counts = { collab: 0, similar: 0, popular: 0 };
+    const counts = { hg_personal: 0, collab: 0, similar: 0, popular: 0 };
     const items = rows.slice(0, MAX_ITEMS).map((row) => {
       let top = "popular", topPts = 0;
       for (const name of Object.keys(row.reasons)) {
@@ -144,10 +181,10 @@ export function createRecommend({ catalog, users = null, sources = null, log = c
         score: Math.round(row.points * 100) / 100,
       };
     });
-    const mode = counts.collab > 0 ? "collab" : counts.similar > 0 ? "similar" : "popular";
+    const mode = counts.hg_personal > 0 ? "hg_personal" : (counts.collab > 0 ? "collab" : counts.similar > 0 ? "similar" : "popular");
     return {
       items,
-      basis: { mode, seeds: seeds.length, coUsers: supporters, total: items.length, counts },
+      basis: { mode, seeds: seeds.length, coUsers: supporters, hgPersonal: hgPersonalCount, total: items.length, counts },
       generatedAt: Date.now(),
     };
   }

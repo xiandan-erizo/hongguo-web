@@ -7,11 +7,12 @@
  * CACHE_REV 只决定缓存目录名，用于在「缓存结构」发生变化时一次性清掉旧目录；
  * 它不影响资源是否最新，因此发布新版本时不需要改它。
  */
-const CACHE_REV = 'v2';
+const CACHE_REV = 'v27';
 const STATIC_CACHE = 'hg-static-' + CACHE_REV;
 const PRECACHE = [
   '/', '/index.html', '/style.css', '/app.js',
-  '/vendor/hls.light.min.js', '/manifest.webmanifest',
+  '/cenc-decrypt.js', '/cenc-worker.js', '/fmp4-stream.js', '/video-enhance.js', '/liquid-glass.js',
+  '/vendor/hls.light.min.js', '/vendor/liquidGL.js', '/manifest.webmanifest',
   '/icons/icon-192.png', '/icons/icon-512.png',
 ];
 

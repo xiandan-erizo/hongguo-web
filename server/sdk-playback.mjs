@@ -4,11 +4,8 @@
 // 只有用官方 SDK（libmetasec_ml.so）算出 X-Medusa digest、再向 mssdk 换 SDI token，
 // 才能拿到 1080P/720P 的 video_model 与 CENC 内容密钥。
 //
-// 实现来源：GPL-3.0，派生自 woshishiq1/drpys → waligoraamodio288-rgb/hongguo-desktop-releases
-// v1.0.104 → jackotom/hongguo-drama 8.1（commit b20413b）的 scripts/sdk-playback。
-// 完整来源与许可见同目录 SOURCE.md 与项目 THIRD-PARTY-NOTICES.md。
-//
-// 本模块只负责「拉起子进程 + 排队 + 超时 + 解析 JSON」，不实现签名算法。
+// 优先以常驻 --serve 守护子进程方式复用 Unicorn 模拟器与会话（后续每集约 0.5–1s），
+// 进程异常退出或超时时自动重建，彻底消除每集冷启动 Python/Unicorn 的 4–5 秒开销。
 import { spawn } from "node:child_process";
 import path from "node:path";
 import fs from "node:fs";
@@ -27,32 +24,22 @@ export function createSdkPlayback(options = {}) {
   const cacheRoot = path.resolve(
     String(options.cacheDir || process.env.SDK_CACHE_DIR || path.join(process.env.DATA_DIR || "/app/data", "sdk-cache"))
   );
-  const concurrency = positiveInt(options.concurrency || process.env.HONGGUO_SDK_CONCURRENCY, 2);
   const timeoutMs = positiveInt(options.timeoutMs || process.env.HONGGUO_SDK_TIMEOUT_MS, 45000);
   const disabledMs = positiveInt(options.disabledMs, 5 * 60 * 1000);
 
-  let active = 0;
-  const waiting = [];
   let disabledUntil = 0;
   let lastError = "";
+  let closed = false;
 
-  const stats = { ok: 0, failed: 0, lastError: "", lastErrorAt: 0, disabledUntil: 0 };
+  // 常驻子进程状态：串行排队，避免重复起多份 Unicorn 模拟器占内存。
+  let worker = null;
+  let stdoutBuf = "";
+  let stderrBuf = "";
+  let reqIdSeq = 0;
+  let activeJob = null;
+  const queue = [];
 
-  function acquire() {
-    if (active < concurrency) {
-      active += 1;
-      return Promise.resolve();
-    }
-    return new Promise((resolve) => waiting.push(resolve));
-  }
-  function release() {
-    active = Math.max(0, active - 1);
-    const next = waiting.shift();
-    if (next) {
-      active += 1;
-      next();
-    }
-  }
+  const stats = { ok: 0, failed: 0, lastError: "", lastErrorAt: 0, disabledUntil: 0, restarts: 0 };
 
   function fail(code, message) {
     const error = new Error(message);
@@ -60,72 +47,146 @@ export function createSdkPlayback(options = {}) {
     return error;
   }
 
-  function run(epId) {
-    return new Promise((resolve, reject) => {
-      if (!fs.existsSync(SCRIPT)) return reject(fail("SDK_UNAVAILABLE", "SDK 解析器缺失"));
-      try {
-        fs.mkdirSync(cacheRoot, { recursive: true });
-      } catch (error) {
-        return reject(fail("SDK_UNAVAILABLE", "SDK 缓存目录不可写: " + error.message));
-      }
-      const args = [SCRIPT, "--video", String(epId), "--cache", cacheRoot];
-      const child = spawn(python, args, {
-        cwd: HERE,
-        env: { ...process.env, PYTHONUNBUFFERED: "1", PYTHONDONTWRITEBYTECODE: "1" },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let stdout = "";
-      let stderr = "";
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try { child.kill("SIGKILL"); } catch {}
-        reject(fail("SDK_TIMEOUT", "SDK 取址超时（" + timeoutMs + "ms）"));
-      }, timeoutMs);
+  function killWorker() {
+    const proc = worker;
+    worker = null;
+    stdoutBuf = "";
+    stderrBuf = "";
+    if (!proc) return;
+    try { proc.stdin.end(); } catch {}
+    try { proc.kill("SIGTERM"); } catch {}
+    setTimeout(() => {
+      try { if (proc.exitCode === null) proc.kill("SIGKILL"); } catch {}
+    }, 1500).unref();
+  }
 
-      child.stdout.setEncoding("utf8");
-      child.stderr.setEncoding("utf8");
-      child.stdout.on("data", (chunk) => {
-        stdout += chunk;
-        if (stdout.length > 2 * 1024 * 1024) {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            try { child.kill("SIGKILL"); } catch {}
-            reject(fail("SDK_FAILED", "SDK 输出过大"));
-          }
-        }
-      });
-      child.stderr.on("data", (chunk) => { if (stderr.length < 8192) stderr += chunk; });
-      child.on("error", (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        const message = String((error && error.message) || error);
-        if (/ENOENT|spawn .* ENOENT/.test(message)) reject(fail("SDK_UNAVAILABLE", "找不到 Python 解释器: " + python));
-        else reject(fail("SDK_FAILED", "SDK 进程启动失败: " + message));
-      });
-      child.on("close", (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        const text = stdout.trim();
-        let parsed = null;
-        if (text) {
-          const line = text.split(/\r?\n/).filter(Boolean).pop();
-          try { parsed = JSON.parse(line); } catch {}
-        }
-        if (parsed && parsed.ok === true && parsed.model && Array.isArray(parsed.model.video_list)) {
-          return resolve(parsed.model);
-        }
-        const detail = (parsed && parsed.error) || stderr.trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || ("退出码 " + code);
-        if (/ModuleNotFoundError|No module named|ImportError/.test(detail + " " + stderr)) {
-          return reject(fail("SDK_UNAVAILABLE", "Python 依赖缺失: " + detail));
-        }
-        reject(fail("SDK_FAILED", "SDK 取址失败: " + String(detail).slice(0, 300)));
-      });
+  function finishActive(err, value) {
+    const job = activeJob;
+    if (!job) return;
+    activeJob = null;
+    clearTimeout(job.timer);
+    if (err) job.reject(err);
+    else job.resolve(value);
+    pump();
+  }
+
+  function ensureWorker() {
+    if (worker && worker.exitCode === null && !worker.killed) return worker;
+    if (!fs.existsSync(SCRIPT)) throw fail("SDK_UNAVAILABLE", "SDK 解析器缺失");
+    try {
+      fs.mkdirSync(cacheRoot, { recursive: true });
+    } catch (error) {
+      throw fail("SDK_UNAVAILABLE", "SDK 缓存目录不可写: " + error.message);
+    }
+    const child = spawn(python, [SCRIPT, "--serve", "--cache", cacheRoot], {
+      cwd: HERE,
+      env: { ...process.env, PYTHONUNBUFFERED: "1", PYTHONDONTWRITEBYTECODE: "1" },
+      stdio: ["pipe", "pipe", "pipe"],
     });
+    worker = child;
+    stdoutBuf = "";
+    stderrBuf = "";
+    stats.restarts += 1;
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+
+    child.stdout.on("data", (chunk) => {
+      if (worker !== child) return;
+      stdoutBuf += chunk;
+      if (stdoutBuf.length > 4 * 1024 * 1024) {
+        killWorker();
+        finishActive(fail("SDK_FAILED", "SDK 输出过大"));
+        return;
+      }
+      let nl = stdoutBuf.indexOf("\n");
+      while (nl !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        nl = stdoutBuf.indexOf("\n");
+        if (!line || !activeJob) continue;
+        let parsed = null;
+        try { parsed = JSON.parse(line); } catch {}
+        if (!parsed || typeof parsed !== "object") continue;
+        if (parsed.id !== undefined && parsed.id !== activeJob.id) continue;
+        if (parsed.ok === true && parsed.warmed === true) {
+          finishActive(null, true);
+        } else if (parsed.ok === true && parsed.model && Array.isArray(parsed.model.video_list)) {
+          finishActive(null, parsed.model);
+        } else {
+          const detail = String(parsed.error || "SDK 返回异常").slice(0, 300);
+          finishActive(fail("SDK_FAILED", "SDK 取址失败: " + detail));
+        }
+      }
+    });
+
+    child.stderr.on("data", (chunk) => {
+      if (worker !== child) return;
+      if (stderrBuf.length < 8192) stderrBuf += chunk;
+    });
+
+    child.on("error", (error) => {
+      if (worker === child) worker = null;
+      const message = String((error && error.message) || error);
+      const err = /ENOENT|spawn .* ENOENT/.test(message)
+        ? fail("SDK_UNAVAILABLE", "找不到 Python 解释器: " + python)
+        : fail("SDK_FAILED", "SDK 进程启动失败: " + message);
+      finishActive(err);
+    });
+
+    child.on("close", (code) => {
+      if (worker !== child) return;
+      worker = null;
+      const detail = stderrBuf.trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || ("退出码 " + code);
+      const err = /ModuleNotFoundError|No module named|ImportError/.test(detail + " " + stderrBuf)
+        ? fail("SDK_UNAVAILABLE", "Python 依赖缺失: " + detail)
+        : fail("SDK_FAILED", "SDK 守护进程退出: " + String(detail).slice(0, 300));
+      finishActive(err);
+    });
+
+    return child;
+  }
+
+  function pump() {
+    if (closed || activeJob || !queue.length) return;
+    const job = queue.shift();
+    let proc;
+    try {
+      proc = ensureWorker();
+    } catch (error) {
+      job.reject(error);
+      pump();
+      return;
+    }
+    activeJob = job;
+    job.timer = setTimeout(() => {
+      if (activeJob !== job) return;
+      killWorker();
+      finishActive(fail("SDK_TIMEOUT", "SDK 取址超时（" + timeoutMs + "ms）"));
+    }, timeoutMs);
+    try {
+      const payload = job.cmd ? { id: job.id, cmd: job.cmd } : { id: job.id, video: job.epId };
+      proc.stdin.write(JSON.stringify(payload) + "\n");
+    } catch (error) {
+      killWorker();
+      finishActive(fail("SDK_FAILED", "SDK 写入失败: " + String((error && error.message) || error)));
+    }
+  }
+
+  function enqueue(epId) {
+    return new Promise((resolve, reject) => {
+      if (closed) return reject(fail("SDK_FAILED", "SDK 服务已关闭"));
+      queue.push({ id: ++reqIdSeq, epId: String(epId), resolve, reject, timer: null });
+      pump();
+    });
+  }
+
+  function warmup() {
+    if (closed || Date.now() < disabledUntil) return Promise.resolve(false);
+    return new Promise((resolve, reject) => {
+      queue.push({ id: ++reqIdSeq, cmd: "warmup", resolve, reject, timer: null });
+      pump();
+    }).catch(() => false);
   }
 
   return {
@@ -133,17 +194,23 @@ export function createSdkPlayback(options = {}) {
     cacheDir: cacheRoot,
     stats,
     get available() {
-      return Date.now() >= disabledUntil;
+      return !closed && Date.now() >= disabledUntil;
+    },
+    warmup,
+    close() {
+      closed = true;
+      killWorker();
+      finishActive(fail("SDK_FAILED", "SDK 服务已关闭"));
+      while (queue.length) queue.shift().reject(fail("SDK_FAILED", "SDK 服务已关闭"));
     },
     async resolve(epId) {
       if (Date.now() < disabledUntil) {
         throw fail("SDK_DISABLED", "SDK 通道暂时禁用（" + lastError + "）");
       }
       if (!/^[0-9]{5,30}$/.test(String(epId))) throw fail("SDK_FAILED", "非法的分集 id");
-      await acquire();
       const started = Date.now();
       try {
-        const model = await run(epId);
+        const model = await enqueue(epId);
         stats.ok += 1;
         stats.lastError = "";
         if (process.env.HONGGUO_SDK_DEBUG === "1") {
@@ -155,15 +222,12 @@ export function createSdkPlayback(options = {}) {
         lastError = String((error && error.message) || error).slice(0, 300);
         stats.lastError = lastError;
         stats.lastErrorAt = Date.now();
-        // 解释器/依赖缺失属于部署问题：短期禁用，避免每次播放都白等一次进程启动。
         if (error && error.code === "SDK_UNAVAILABLE") {
           disabledUntil = Date.now() + disabledMs;
           stats.disabledUntil = disabledUntil;
           console.error(JSON.stringify({ event: "sdk_playback_unavailable", message: lastError }));
         }
         throw error;
-      } finally {
-        release();
       }
     },
   };

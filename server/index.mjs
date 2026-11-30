@@ -9,6 +9,9 @@ import { createMonitor } from "./monitor.mjs";
 import { createRecommend } from "./recommend.mjs";
 import { openDb } from "./db.mjs";
 import { UserStore } from "./users.mjs";
+import { createHongguoAccountService } from "./hongguo-account.mjs";
+import { createFilterCatalog } from "./filter-catalog.mjs";
+import { createDanmakuService } from "./danmaku.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { version } = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"));
@@ -18,6 +21,8 @@ const HOST = process.env.HOST || "0.0.0.0";
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, "data");
 const BUILTIN_DIR = process.env.SOURCES_DIR || path.join(ROOT, "sources", "builtin");
 const TOKEN = process.env.TOKEN || "";
+const REQUIRE_LOGIN = /^(1|true|yes)$/i.test(String(process.env.REQUIRE_LOGIN || ""));
+const DIRECT_PLAY = /^(1|true|yes)$/i.test(String(process.env.DIRECT_PLAY || ""));
 const MAX_STREAMS = Number(process.env.MAX_STREAMS || 6);
 const SOURCE_AUTO_UPDATE = process.env.SOURCE_AUTO_UPDATE !== "0";
 const updateIntervalHours = Number(process.env.SOURCE_UPDATE_INTERVAL_HOURS);
@@ -48,7 +53,7 @@ if (!TOKEN) {
 }
 
 const sources = new SourceManager({ builtinDir: BUILTIN_DIR, dataDir: DATA_DIR });
-const catalog = createCatalog({ provider, sources });
+const catalog = createCatalog({ provider, sources, directPlay: DIRECT_PLAY });
 const monitor = PLAYBACK_MONITOR
   ? createMonitor({
     provider,
@@ -57,22 +62,31 @@ const monitor = PLAYBACK_MONITOR
     threshold: PLAYBACK_ALERT_THRESHOLD,
     webhookUrl: ALERT_WEBHOOK_URL,
     version,
+    directPlay: DIRECT_PLAY,
   })
   : null;
 const db = openDb(DATA_DIR);
-const users = new UserStore(db);
-const recommend = createRecommend({ catalog, users, sources });
+const users = new UserStore(db, { dataDir: DATA_DIR });
+const hgAccount = createHongguoAccountService({ users, provider });
+const filterCatalog = createFilterCatalog();
+const danmaku = createDanmakuService({ dataDir: DATA_DIR });
+const recommend = createRecommend({ catalog, filterCatalog, users, sources });
 const server = createServer({
   provider,
   sources,
   catalog,
   users,
+  hgAccount,
+  filterCatalog,
+  danmaku,
   monitor,
   recommend,
   webDir: path.join(ROOT, "web"),
   token: TOKEN,
+  requireLogin: REQUIRE_LOGIN,
   version,
   maxStreams: Number.isInteger(MAX_STREAMS) && MAX_STREAMS > 0 ? MAX_STREAMS : 6,
+  directPlay: DIRECT_PLAY,
 });
 
 server.on("error", (error) => {
@@ -83,11 +97,14 @@ server.on("error", (error) => {
 
 server.listen(PORT, HOST, () => {
   console.log(
-    JSON.stringify({ event: "listening", url: "http://" + HOST + ":" + PORT, version, active: sources.activeId, sources: sources.list().sources.length }),
+    JSON.stringify({ event: "listening", url: "http://" + HOST + ":" + PORT, version, directPlay: DIRECT_PLAY, active: sources.activeId, sources: sources.list().sources.length }),
   );
-  // 后台预热搜索池（不阻塞启动，失败只记日志）。
+  // 后台预热搜索池与 SDK 常驻会话（不阻塞启动，失败只记日志）。
   setTimeout(() => {
     Promise.resolve(catalog.warmup && catalog.warmup()).catch(() => {});
+    if (DIRECT_PLAY && typeof provider.warmupSdk === "function") {
+      Promise.resolve(provider.warmupSdk()).catch(() => {});
+    }
   }, 1500).unref();
   if (SOURCE_AUTO_UPDATE) {
     sources.startAutoUpdate({
@@ -120,6 +137,7 @@ function shutdown(signal) {
   closing = true;
   console.log(JSON.stringify({ event: "shutdown", signal }));
   try { if (monitor) monitor.stop(); } catch {}
+  try { if (provider.close) provider.close(); } catch {}
   try { sources.close(); } catch {}
   server.close(() => {
     try { db.close(); } catch {}

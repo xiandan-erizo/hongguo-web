@@ -697,6 +697,17 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       const meta = item.video_meta || {};
       const url = String(item.main_url || item.backup_url || "").trim();
       if (!/^https?:\/\//i.test(url)) continue;
+      const rawBackups = [
+        item.backup_url,
+        item.backup_url_1,
+        item.backup_url_2,
+        ...(Array.isArray(item.backup_url_list) ? item.backup_url_list : []),
+      ];
+      const backupUrls = [];
+      for (const candidate of rawBackups) {
+        const s = String(candidate || "").trim();
+        if (/^https?:\/\//i.test(s) && s !== url && !backupUrls.includes(s)) backupUrls.push(s);
+      }
       const pixelHeight = Number(meta.vheight) || 0;
       const pixelWidth = Number(meta.vwidth) || 0;
       if (!pixelHeight) continue;
@@ -727,6 +738,7 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
         bitrate: Number(meta.bitrate) || 0,
         size: Number(meta.size) || 0,
         url,
+        backupUrls,
         contentKey,
       });
     }
@@ -775,6 +787,13 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       const size = cache.size;
       cache.clear();
       return size;
+    },
+    close() {
+      if (sdkPlayback && typeof sdkPlayback.close === "function") sdkPlayback.close();
+    },
+    warmup() {
+      if (sdkPlayback && typeof sdkPlayback.warmup === "function") return sdkPlayback.warmup();
+      return Promise.resolve(false);
     },
     async info(epId) {
       const model = await fetchModel(epId);

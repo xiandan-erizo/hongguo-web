@@ -72,19 +72,85 @@ function pageOf(q) {
   return page;
 }
 
-function requireToken(req, token, url) {
+const COOKIE_MAX_AGE = 90 * 24 * 60 * 60; // 90 天（绕过 Safari ITP 7 天前端存储清理限制）
+const SITE_TOKEN_COOKIE = "hg_site_token";
+const USER_SID_COOKIE = "hg_user_sid";
+
+function parseCookies(req) {
+  const out = new Map();
+  const raw = String((req && req.headers && req.headers.cookie) || "");
+  if (!raw) return out;
+  for (const part of raw.split(";")) {
+    const at = part.indexOf("=");
+    if (at <= 0) continue;
+    const k = part.slice(0, at).trim();
+    let v = part.slice(at + 1).trim();
+    if (!k) continue;
+    try { v = decodeURIComponent(v); } catch {}
+    out.set(k, v);
+  }
+  return out;
+}
+
+function isSecureRequest(req) {
+  if (req && req.socket && req.socket.encrypted) return true;
+  const proto = String((req && req.headers && req.headers["x-forwarded-proto"]) || "").split(",")[0].trim().toLowerCase();
+  return proto === "https";
+}
+
+function setHttpCookie(res, req, name, value, maxAge = COOKIE_MAX_AGE) {
+  if (!res || res.headersSent) return;
+  const attrs = [
+    `${name}=${encodeURIComponent(String(value || ""))}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${Math.max(0, Math.floor(Number(maxAge) || 0))}`,
+  ];
+  if (isSecureRequest(req)) attrs.push("Secure");
+  const line = attrs.join("; ");
+  const prev = res.getHeader("set-cookie");
+  if (!prev) res.setHeader("set-cookie", [line]);
+  else if (Array.isArray(prev)) res.setHeader("set-cookie", [...prev, line]);
+  else res.setHeader("set-cookie", [String(prev), line]);
+}
+
+function clearHttpCookie(res, req, name) {
+  setHttpCookie(res, req, name, "", 0);
+}
+
+function safeTokenMatch(candidate, expectedToken) {
+  if (!candidate || !expectedToken) return false;
+  const expected = Buffer.from(String(expectedToken));
+  const actual = Buffer.from(String(candidate));
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function hasValidToken(req, token, url, cookies) {
+  if (!token) return true;
   const expected = Buffer.from("Bearer " + token);
   const candidates = [req.headers.authorization || ""];
   // 查询参数鉴权只为「浏览器媒体请求带不了自定义头」这条路径存在：
   // at 是前端自己的参数名，token 仅作老链接兼容（两者都不再被当作上游 token 转发）。
   const queryToken = url && (url.searchParams.get("at") || url.searchParams.get("token"));
   if (queryToken) candidates.push("Bearer " + queryToken);
-  const ok = candidates.some((value) => {
+  const cookieToken = cookies && cookies.get(SITE_TOKEN_COOKIE);
+  if (cookieToken) candidates.push("Bearer " + cookieToken);
+  return candidates.some((value) => {
     const actual = Buffer.from(value);
     return actual.length === expected.length && timingSafeEqual(actual, expected);
   });
+}
+
+function requireToken(req, res, token, url, cookies) {
+  const ok = hasValidToken(req, token, url, cookies);
   // 用独立业务码：前端据此弹「访问口令」输入框（PWA 无地址栏，只能靠界面填）。
   if (!ok) throw fail("TOKEN_REQUIRED", "服务访问口令不正确");
+  // 口令验证通过且未种长期 HttpOnly Cookie（或已变）时自动补种 90 天 Cookie，防止 Safari 7 天清 localStorage 后重复输入口令
+  const curCookie = cookies && cookies.get(SITE_TOKEN_COOKIE);
+  if (!safeTokenMatch(curCookie, token)) {
+    setHttpCookie(res, req, SITE_TOKEN_COOKIE, token, COOKIE_MAX_AGE);
+  }
 }
 
 // 未设 TOKEN 的部署（本机自用最常见）不能让管理接口裸奔到公网：
@@ -145,13 +211,18 @@ function rateLimit(req) {
 const FORCE_COOLDOWN_MS = 60 * 1000;
 const FOLLOW_DUE_MAX = 20;
 
-export function createServer({ provider, sources, catalog, users = null, monitor = null, recommend = null, webDir, token = "", version = "0.0.0", maxStreams = 6 }) {
+export function createServer({ provider, sources, catalog, users = null, hgAccount = null, filterCatalog = null, danmaku = null, monitor = null, recommend = null, webDir, token = "", requireLogin = false, version = "0.0.0", maxStreams = 6, directPlay = false }) {
   const forceCheckedAt = new Map();
   const serveStatic = createStaticHandler(webDir);
   const serveStream = createStreamHandler({ provider, limit: maxStreams });
 
+  function currentUserToken(ctx) {
+    const headerTok = String((ctx.req.headers && ctx.req.headers["x-auth-token"]) || "").trim();
+    if (headerTok) return headerTok;
+    return String((ctx.cookies && ctx.cookies.get(USER_SID_COOKIE)) || "").trim();
+  }
   function currentUser(ctx) {
-    const t = ctx.req.headers["x-auth-token"];
+    const t = currentUserToken(ctx);
     return users && t ? users.auth(t) : null;
   }
   function requireUser(ctx) {
@@ -165,17 +236,30 @@ export function createServer({ provider, sources, catalog, users = null, monitor
 
   // 路由表：[方法, 路径正则, 处理函数]。处理函数返回即响应完成；抛错交给统一错误层。
   const routes = [
-    ["GET", /^\/health$/, ({ json }) =>
-      json(200, {
+    ["GET", /^\/health$/, (ctx) => {
+      const { req, url, cookies, json } = ctx;
+      const authed = Boolean(users && currentUser(ctx));
+      return json(200, {
         service: "hongguo-web",
         ok: true,
         version,
         active: sources.activeId,
         sources: sources.list().sources.length,
         accounts: Boolean(users),
-        // 只暴露「要不要口令」，不暴露口令本身；前端据此在启动时决定是否弹口令框。
+        // 只暴露「要不要口令 / 是否强制登录 / 当前 Cookie 状态」，绝不暴露密钥本身
         tokenRequired: Boolean(token),
-      })],
+        tokenValid: Boolean(!token || hasValidToken(req, token, url, cookies)),
+        loginRequired: Boolean(requireLogin && users),
+        loggedIn: authed,
+        hasSessionCookie: Boolean(cookies && cookies.get(USER_SID_COOKIE)),
+        // 是否为纯客户端直连播放模式（禁止任何视频流量经过服务端）。
+        directPlay: Boolean(directPlay),
+      });
+    }],
+    ["POST", /^\/api\/token\/clear$/, (ctx) => {
+      clearHttpCookie(ctx.res, ctx.req, SITE_TOKEN_COOKIE);
+      return ctx.json(200, { ok: true });
+    }],
 
     ["GET", /^\/api\/metrics$/, ({ json }) =>
       json(200, {
@@ -195,6 +279,8 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       const cleared = {
         catalog: typeof catalog.clearCache === "function" ? catalog.clearCache() : null,
         provider: typeof provider.clearCache === "function" ? provider.clearCache() : null,
+        filter: filterCatalog && typeof filterCatalog.clearCache === "function" ? (filterCatalog.clearCache(), true) : null,
+        danmaku: danmaku && typeof danmaku.clearCache === "function" ? (danmaku.clearCache(), true) : null,
       };
       console.log(JSON.stringify({ event: "cache_clear", cleared }));
       return json(200, { ok: true, cleared });
@@ -208,26 +294,77 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       return json(200, await monitor.checkNow());
     }],
 
-    // ---- 账号（注册 / 登录 / 会话） ----
+    // ---- 账号（注册 / 登录 / 会话，同步下发 90 天 HttpOnly Cookie 抵御 Safari 7 天清存储） ----
     ["POST", /^\/api\/auth\/register$/, async (ctx) => {
       if (!users) throw fail("NOT_FOUND", "账号系统未启用");
       rateLimit(ctx.req);
       const body = parseJsonBody(await readBody(ctx.req));
-      return ctx.json(200, users.register(body.username, body.password));
+      const resData = users.register(body.username, body.password);
+      if (resData && resData.token) setHttpCookie(ctx.res, ctx.req, USER_SID_COOKIE, resData.token, COOKIE_MAX_AGE);
+      return ctx.json(200, resData);
     }],
     ["POST", /^\/api\/auth\/login$/, async (ctx) => {
       if (!users) throw fail("NOT_FOUND", "账号系统未启用");
       rateLimit(ctx.req);
       const body = parseJsonBody(await readBody(ctx.req));
-      return ctx.json(200, users.login(body.username, body.password));
+      const resData = users.login(body.username, body.password);
+      if (resData && resData.token) setHttpCookie(ctx.res, ctx.req, USER_SID_COOKIE, resData.token, COOKIE_MAX_AGE);
+      return ctx.json(200, resData);
     }],
     ["POST", /^\/api\/auth\/logout$/, (ctx) => {
+      clearHttpCookie(ctx.res, ctx.req, USER_SID_COOKIE);
       if (!users) return ctx.json(200, { ok: true });
-      return ctx.json(200, users.logout(String(ctx.req.headers["x-auth-token"] || "")));
+      return ctx.json(200, users.logout(currentUserToken(ctx)));
     }],
     ["GET", /^\/api\/auth\/me$/, (ctx) => {
       const u = requireUser(ctx);
-      return ctx.json(200, { user: { id: u.id, username: u.username } });
+      // 老用户从 localStorage 带着 X-Auth-Token 回来时，自动补种/续期 90 天 HttpOnly Cookie
+      if (u && u.token) setHttpCookie(ctx.res, ctx.req, USER_SID_COOKIE, u.token, COOKIE_MAX_AGE);
+      return ctx.json(200, { user: { id: u.id, username: u.username, hongguo: u.hongguo || null } });
+    }],
+    ["PUT", /^\/api\/auth\/profile$/, async (ctx) => {
+      const u = requireUser(ctx);
+      const body = parseJsonBody(await readBody(ctx.req));
+      const updated = users.renameUser(u.id, body.username);
+      return ctx.json(200, { user: updated });
+    }],
+
+    // ---- 多用户红果官方二维码扫码登录 / 绑定 / 官方书架与历史同步 ----
+    ["POST", /^\/api\/auth\/hg\/qr\/start$/, async (ctx) => {
+      if (!users || !hgAccount) throw fail("NOT_FOUND", "红果扫码登录未启用");
+      rateLimit(ctx.req);
+      const cur = currentUser(ctx);
+      return ctx.json(200, await hgAccount.startQrLogin({ ownerUserId: cur ? cur.id : null }));
+    }],
+    ["GET", /^\/api\/auth\/hg\/qr\/poll$/, async (ctx) => {
+      if (!users || !hgAccount) throw fail("NOT_FOUND", "红果扫码登录未启用");
+      const loginId = (ctx.q.get("loginId") || "").trim();
+      if (!loginId) throw fail("BAD_INPUT", "缺少 loginId");
+      const cur = currentUser(ctx);
+      const result = await hgAccount.pollQrLogin(loginId, { currentUserId: cur ? cur.id : null });
+      if (result && result.status === "signed-in" && result.token) {
+        setHttpCookie(ctx.res, ctx.req, USER_SID_COOKIE, result.token, COOKIE_MAX_AGE);
+      }
+      return ctx.json(200, result);
+    }],
+    ["POST", /^\/api\/auth\/hg\/qr\/cancel$/, async (ctx) => {
+      if (!hgAccount) return ctx.json(200, { ok: true });
+      const body = parseJsonBody(await readBody(ctx.req));
+      return ctx.json(200, hgAccount.cancelQrLogin(body.loginId || ""));
+    }],
+    ["DELETE", /^\/api\/me\/hg$/, (ctx) => {
+      const u = requireUser(ctx);
+      return ctx.json(200, users.unbindHongguo(u.id));
+    }],
+    ["GET", /^\/api\/me\/hg\/favorites$/, async (ctx) => {
+      if (!hgAccount) throw fail("NOT_FOUND", "红果官方同步未启用");
+      const u = requireUser(ctx);
+      return ctx.json(200, await hgAccount.officialFavorites(u.id, { sync: ctx.q.get("sync") === "1" }));
+    }],
+    ["GET", /^\/api\/me\/hg\/history$/, async (ctx) => {
+      if (!hgAccount) throw fail("NOT_FOUND", "红果官方同步未启用");
+      const u = requireUser(ctx);
+      return ctx.json(200, await hgAccount.officialHistory(u.id, { sync: ctx.q.get("sync") === "1" }));
     }],
 
     // ---- 我的数据：观看历史（跨设备同步） ----
@@ -375,8 +512,46 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     // ---- 目录 ----
     ["GET", /^\/api\/home$/, async ({ json, q }) =>
       json(200, await catalog.home(q.get("source") || undefined, pageOf(q)))],
-    ["GET", /^\/api\/recommend$/, async ({ json, q }) =>
-      json(200, await catalog.recommend(pageOf(q)))],
+    ["GET", /^\/api\/recommend$/, async (ctx) => {
+      const page = pageOf(ctx.q);
+      if (filterCatalog) {
+        const u = currentUser(ctx);
+        const cookie = u && users ? users.getHongguoCookie(u.id) : "";
+        try {
+          const r = await filterCatalog.query({}, page, { userId: u ? u.id : 0, cookie });
+          if (r && Array.isArray(r.items) && r.items.length) {
+            return ctx.json(200, {
+              source: "hongguo",
+              sourceName: r.personalized ? "红果个性推荐" : "红果推荐",
+              personalized: Boolean(r.personalized),
+              recommend: true,
+              page,
+              items: r.items,
+              hasMore: Boolean(r.hasMore),
+            });
+          }
+        } catch { /* App 推荐流偶发异常时静默回退旧榜单池 */ }
+      }
+      return ctx.json(200, await catalog.recommend(page));
+    }],
+    ["GET", /^\/api\/filter$/, async (ctx) => {
+      if (!filterCatalog) throw fail("NOT_FOUND", "多维筛选未启用");
+      const params = {};
+      for (const k of ["genre", "art_style", "theme", "role", "epoch", "sort", "gender", "status", "online_time"]) {
+        const v = ctx.q.get(k);
+        if (v) params[k] = v;
+      }
+      const u = currentUser(ctx);
+      const cookie = u && users ? users.getHongguoCookie(u.id) : "";
+      return ctx.json(200, await filterCatalog.query(params, pageOf(ctx.q), { userId: u ? u.id : 0, cookie }));
+    }],
+    ["GET", /^\/api\/danmaku$/, async ({ json, q }) => {
+      if (!danmaku) throw fail("NOT_FOUND", "弹幕服务未启用");
+      const seriesId = (q.get("seriesId") || "").trim();
+      const vid = (q.get("vid") || "").trim();
+      const limit = Math.min(1200, Math.max(1, Math.floor(Number(q.get("limit") || 1000) || 1000)));
+      return json(200, await danmaku.fetchDanmaku({ seriesId, vid, limit, fresh: q.get("fresh") === "1" }));
+    }],
     ["GET", /^\/api\/category$/, async ({ json, q }) => {
       const tid = (q.get("tid") || "").trim();
       if (!tid) throw fail("BAD_INPUT", "缺少分类参数");
@@ -419,11 +594,13 @@ export function createServer({ provider, sources, catalog, users = null, monitor
 
     // ---- 媒体 ----
     ["GET", /^\/api\/media$/, async ({ req, res, q }) => {
+      if (directPlay) throw fail("DIRECT_PLAY_ONLY", "当前服务已启用客户端直连播放模式，禁止媒体流量经由服务器转发");
       const target = q.get("u");
       if (!target) throw fail("BAD_INPUT", "缺少 u");
       await proxyMedia(req, res, { url: target, referer: q.get("r") || "", ua: q.get("ua") || "" });
     }],
     ["GET", /^\/api\/hls$/, async ({ req, res, q }) => {
+      if (directPlay) throw fail("DIRECT_PLAY_ONLY", "当前服务已启用客户端直连播放模式，禁止媒体流量经由服务器转发");
       const target = q.get("u");
       if (!target) throw fail("BAD_INPUT", "缺少 u");
       // st 是「源自己在上游地址里声明的 token」，会原样带给上游 CDN；
@@ -440,6 +617,7 @@ export function createServer({ provider, sources, catalog, users = null, monitor
 
     // ---- 内置红果：服务端解密流 ----
     ["GET", /^\/api\/stream\/(\d{1,30}|v1_[A-Za-z0-9_-]{20,40})$/, async ({ req, res, params, q }) => {
+      if (directPlay) throw fail("DIRECT_PLAY_ONLY", "当前服务已启用客户端直连播放模式，禁止视频流经由服务器转发");
       return serveStream(req, res, params[0], q.get("q") || "auto", q.get("vvc") === "1");
     }],
 
@@ -447,6 +625,7 @@ export function createServer({ provider, sources, catalog, users = null, monitor
     // 清单里写的是绝对路径分片地址；带访问口令的部署要把 at 一路带到分片请求上，
     // 否则 hls.js 请求分片时没有口令，全部 401。
     ["GET", /^\/api\/tc\/(\d{1,30})\/([^/]+)\/index\.m3u8$/, async ({ req, res, params, url }) => {
+      if (directPlay) throw fail("DIRECT_PLAY_ONLY", "当前服务已启用客户端直连播放模式，已禁用服务端转码");
       const at = url.searchParams.get("at");
       await serveTranscodePlaylist({
         provider,
@@ -459,6 +638,7 @@ export function createServer({ provider, sources, catalog, users = null, monitor
       });
     }],
     ["GET", /^\/api\/tc\/(\d{1,30})\/([^/]+)\/([^/]+)$/, async ({ req, res, params }) => {
+      if (directPlay) throw fail("DIRECT_PLAY_ONLY", "当前服务已启用客户端直连播放模式，已禁用服务端转码");
       await serveTranscodeFile({
         epId: params[0],
         quality: decode(params[1]),
@@ -472,10 +652,18 @@ export function createServer({ provider, sources, catalog, users = null, monitor
 
   async function dispatch(req, res) {
     const url = new URL(req.url || "/", "http://localhost");
+    const cookies = parseCookies(req);
     const json = (status, value) => sendJson(res, status, value);
-    const ctx = { req, res, url, q: url.searchParams, json, params: [] };
+    const ctx = { req, res, url, q: url.searchParams, cookies, json, params: [] };
 
-    if (token && url.pathname.startsWith("/api/")) requireToken(req, token, url);
+    if (token && url.pathname.startsWith("/api/") && url.pathname !== "/api/token/clear") {
+      requireToken(req, res, token, url, cookies);
+    }
+
+    // 强制登录后观看（REQUIRE_LOGIN=1）：未登录仅放行 /api/auth/* 与 /api/token/clear，其余业务接口一律 401
+    if (requireLogin && users && url.pathname.startsWith("/api/") && !url.pathname.startsWith("/api/auth/") && url.pathname !== "/api/token/clear") {
+      if (!currentUser(ctx)) throw fail("UNAUTHORIZED", "请先登录后观看");
+    }
 
     // 没有口令时，管理写接口与 /api/metrics 只对内网开放（见 ADMIN_WRITE 注释）。
     // 反代部署下 remoteAddress 恒为代理私网地址，不能据此判内网：未声明信任代理却带

@@ -293,7 +293,7 @@ function createBuiltinSearch(provider) {
   return builtinSearch;
 }
 
-export function createCatalog({ provider, sources }) {
+export function createCatalog({ provider, sources, directPlay = false }) {
   const builtinSearch = createBuiltinSearch(provider);
   // 推荐池最后一次成功的结果：上游整批失败时用它兜底。
   let recommendGood = null;
@@ -594,8 +594,12 @@ export function createCatalog({ provider, sources }) {
       const seasons = await seasonsTask;
       // 用户看详情页时顺手预热第一集的官方清晰度（不阻塞详情返回）：
       // 点播放时 /api/play 直接命中缓存，起播少等 1–2 秒，也不会因超时误判「没有高清档」。
-      if (episodes.length && typeof provider.quality === "function") {
-        Promise.resolve(provider.quality(episodes[0].id)).catch(() => {});
+      if (episodes.length) {
+        if (directPlay && typeof provider.directPlay === "function") {
+          Promise.resolve(provider.directPlay(episodes[0].id, 30000)).catch(() => {});
+        } else if (typeof provider.quality === "function") {
+          Promise.resolve(provider.quality(episodes[0].id)).catch(() => {});
+        }
       }
       return {
         source: entry.id,
@@ -605,7 +609,7 @@ export function createCatalog({ provider, sources }) {
         desc: data.description || "",
         remarks: data.badge || "",
         tags: normTags(data.tags),
-        lines: episodes.length ? [{ flag: "hg", name: "红果（服务端解密）", episodes }] : [],
+        lines: episodes.length ? [{ flag: "hg", name: directPlay ? "红果（客户端直连）" : "红果（服务端解密）", episodes }] : [],
         episodes,
         seasons,
       };
@@ -640,6 +644,107 @@ export function createCatalog({ provider, sources }) {
     if (!id) throw fail("BAD_INPUT", "缺少剧集 id");
     if (entry.type === "builtin") {
       if (!/^(?:\d{1,30}|v1_[A-Za-z0-9_-]{20,40})$/.test(String(id))) throw fail("BAD_INPUT", "剧集 id 无效");
+      if (directPlay) {
+        // 纯客户端直连模式：服务端仅解析上游 CDN 直链与 CENC 密钥，绝不中转或转码视频流。
+        // 优先走官方 SDK 常驻通道（约 300ms）；仅在官网 v1_ 集号或官方未返回可播档时回落 compatDirect，
+        // 避免每集都被已限流的旧 compat 接口拖慢 1 秒。
+        const epStr = String(id);
+        const isWebV1 = epStr.startsWith("v1_");
+        let info = { tiers: [], expire: 0, error: "" };
+        if (!isWebV1 && typeof provider.directPlay === "function") {
+          info = await provider.directPlay(epStr, 30000).catch((error) => ({
+            tiers: [],
+            expire: 0,
+            error: String((error && error.message) || error),
+          }));
+        }
+        const qualityError = String((info && info.error) || "");
+        const all = info && Array.isArray(info.tiers) && info.tiers.length ? info.tiers : [];
+        const vvcCount = all.filter((tier) => tier.codec === "vvc").length;
+        const playable = all
+          .filter((tier) => tier && tier.url && tier.codec !== "vvc")
+          .map((tier) => ({
+            key: tier.key,
+            label: tier.label,
+            height: tier.height,
+            codec: tier.codec,
+            transcode: false,
+            hls: false,
+            direct: true,
+            encrypted: Boolean(tier.contentKeyHex),
+            contentKey: tier.contentKeyHex || "",
+            url: tier.url,
+            backupUrls: Array.isArray(tier.backupUrls) ? tier.backupUrls : [],
+            size: tier.size || 0,
+          }));
+        let compat = null;
+        if (!playable.length && typeof provider.compatDirect === "function") {
+          compat = await provider.compatDirect(epStr, 6000).catch(() => null);
+        }
+        if (qualityError && /不存在|无效|404|下架|not found|101000/i.test(qualityError) && !(compat && compat.url)) {
+          throw fail("NOT_FOUND", "剧集不存在或已下架");
+        }
+        const compatOpt = compat && compat.url
+          ? {
+            key: "compat",
+            label: "360P 兼容",
+            height: 360,
+            codec: compat.codec || "h264",
+            transcode: false,
+            hls: false,
+            direct: true,
+            encrypted: Boolean(compat.keyHex),
+            contentKey: compat.keyHex || "",
+            url: compat.url,
+            backupUrls: [],
+            size: 0,
+          }
+          : null;
+        const topTier = playable[0] || compatOpt;
+        if (!topTier) {
+          throw fail("UPSTREAM_EMPTY", qualityError || "红果播放直链暂不可用，请稍后重试");
+        }
+        const options = [
+          {
+            key: "auto",
+            label: "自动（最高）",
+            height: topTier.height,
+            codec: topTier.codec,
+            transcode: false,
+            hls: false,
+            direct: true,
+            encrypted: topTier.encrypted,
+            contentKey: topTier.contentKey,
+            url: topTier.url,
+            backupUrls: topTier.backupUrls,
+            size: topTier.size,
+          },
+          ...playable,
+          ...(compatOpt ? [compatOpt] : []),
+        ];
+        const noteParts = [
+          "纯客户端直连模式：视频由浏览器直接从上游 CDN 拉取并在本地解密，不经过服务器流量。",
+        ];
+        if (playable.some((t) => t.codec === "hevc")) {
+          noteParts.push("高清档为 HEVC 编码，需浏览器/设备支持 HEVC 硬解（macOS/iOS/新版 Chrome/Edge 通常原生支持）；不支持时自动回落至 360P H.264 兼容档。");
+        }
+        if (vvcCount) {
+          noteParts.push("H.266/VVC 档位浏览器无法原生解码，直连模式下已隐藏。");
+        }
+        return {
+          type: "native",
+          direct: true,
+          encrypted: topTier.encrypted,
+          contentKey: topTier.contentKey,
+          url: topTier.url,
+          backupUrls: topTier.backupUrls,
+          contentType: "video/mp4",
+          quality: {
+            options,
+            note: noteParts.join(" "),
+          },
+        };
+      }
       // 官方接口能取到真实多档（360P–1080P，全部 HEVC + CENC），服务端解密后按 Range 转发。
       // 菜单要如实反映可用档位：查不到档位时只列 360P 兼容档，不伪造点不开的高清项。
       // 档位信息只用于渲染菜单：它失败（超时/上游抖动/熔断）不能连累取流地址，否则本来能播的剧也 502。
@@ -758,6 +863,15 @@ export function createCatalog({ provider, sources }) {
     const referer = headerValue(headers, "referer");
     // 部分源只接受自己的 UA（如 okhttp/牛牛），把 UA 也带到代理参数里。
     const userAgent = headerValue(headers, "user-agent").replace(/[\r\n]/g, "").slice(0, 300);
+    if (directPlay) {
+      return {
+        type,
+        url,
+        direct: true,
+        encrypted: false,
+        needsCustomHeaders: Boolean(referer || userAgent),
+      };
+    }
     const encoded = encodeURIComponent(url);
     const proxyBase = type === "hls" ? "/api/hls?u=" : "/api/media?u=";
     // 只回本站代理地址：源侧 headers（可能含源自己的 Authorization/Cookie）与上游直链
@@ -917,6 +1031,15 @@ export function createCatalog({ provider, sources }) {
               const detail = await withTimeout(provider.detail(String(first.id)), 15000, "健康检查详情超时");
               const episode = detail.episodes && detail.episodes[0];
               if (!episode) return null;
+              if (directPlay && typeof provider.directPlay === "function") {
+                const info = await withTimeout(provider.directPlay(String(episode.id), 15000), 20000, "健康检查取址超时");
+                const playable = (info.tiers || []).filter((t) => t && t.url && t.codec !== "vvc");
+                return {
+                  ok: playable.length > 0,
+                  direct: true,
+                  tiers: playable.length,
+                };
+              }
               const stream = await withTimeout(provider.stream(String(episode.id), { track: false }), 20000, "健康检查取流超时");
               const chunk = await stream.chunk(0, Math.min(15, Math.max(0, stream.total - 1)));
               const head = Buffer.from(chunk).subarray(4, 8).toString("ascii");

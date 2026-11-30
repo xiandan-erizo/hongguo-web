@@ -1,7 +1,7 @@
-"""Resolve one Hongguo episode through the official SDK digest path.
+"""Resolve Hongguo episodes through the official SDK digest path.
 
-The build script supplies the protocol modules and verified SDK materials
-from the pinned reference source archive.
+Supports both single-shot (--video) and persistent JSON-lines daemon (--serve)
+modes so consecutive episode lookups reuse the loaded SDK image and session.
 """
 
 import argparse
@@ -127,79 +127,182 @@ def register(cache):
     return context
 
 
-def resolve(video, cache):
-    # Parallel downloads may start with an empty cache; initialize its shared
-    # device and SDK assets once before independent playback sessions begin.
-    with cache_lock(cache):
-        context = register(cache)
-        assets = load_assets(cache, allow_download=True)
-    materials = decode_app_config(assets.configuration)
-    image = read_sdk_image(assets.image)
-    sdk_core = SdkDigestCore(assets.image)
+class SdkSession:
+    HEAP_RESET_OFFSET = 0x600000
 
-    def core(payload, selector, seconds):
-        return sdk_core.digest(payload, selector, seconds)[0][:16]
+    def __init__(self, cache):
+        self.cache = Path(cache).resolve()
+        self.context = None
+        self.assets = None
+        self.materials = None
+        self.image = None
+        self.sdk_core = None
+        self.token = None
+        self.ladon = 0
 
-    prepared = prepare_bootstrap(
-        context,
-        int(time.time() * 1000),
-        materials=materials,
-        image=image,
-        core=core,
-    )
-    result = exchange_response(
-        send_prepared(prepared),
-        common=materials.exchange_key,
-        inner=image.exchange_inner_key,
-    )
-    ladon = prepared.next_ladon
-    if result.status == 202:
+    def _init_materials(self):
+        if self.context is not None and self.sdk_core is not None:
+            return
+        with cache_lock(self.cache):
+            self.context = register(self.cache)
+            self.assets = load_assets(self.cache, allow_download=True)
+        self.materials = decode_app_config(self.assets.configuration)
+        self.image = read_sdk_image(self.assets.image)
+        self.sdk_core = SdkDigestCore(self.assets.image)
+
+    def _core(self, payload, selector, seconds):
+        return self.sdk_core.digest(payload, selector, seconds)[0][:16]
+
+    def _reset_core_if_needed(self):
+        if self.sdk_core is None or self.sdk_core.heap >= self.sdk_core.HEAP + self.HEAP_RESET_OFFSET:
+            self.sdk_core = SdkDigestCore(self.assets.image)
+
+    def _bootstrap(self):
+        self._init_materials()
+        self._reset_core_if_needed()
         prepared = prepare_bootstrap(
-            context,
+            self.context,
             int(time.time() * 1000),
-            materials=materials,
-            image=image,
-            core=core,
-            token=result.token,
-            previous_ladon=ladon,
+            materials=self.materials,
+            image=self.image,
+            core=self._core,
         )
         result = exchange_response(
             send_prepared(prepared),
-            common=materials.exchange_key,
-            inner=image.exchange_inner_key,
+            common=self.materials.exchange_key,
+            inner=self.image.exchange_inner_key,
         )
         ladon = prepared.next_ladon
-    if result.status != 200:
-        raise RuntimeError(f"SDK session status {result.status}")
+        if result.status == 202:
+            prepared = prepare_bootstrap(
+                self.context,
+                int(time.time() * 1000),
+                materials=self.materials,
+                image=self.image,
+                core=self._core,
+                token=result.token,
+                previous_ladon=ladon,
+            )
+            result = exchange_response(
+                send_prepared(prepared),
+                common=self.materials.exchange_key,
+                inner=self.image.exchange_inner_key,
+            )
+            ladon = prepared.next_ladon
+        if result.status != 200:
+            raise RuntimeError(f"SDK session status {result.status}")
+        self.token = result.token
+        self.ladon = ladon
 
-    playback = prepare_playback_v5(
-        context,
-        video,
-        int(time.time() * 1000),
-        token=result.token,
-        previous_ladon=ladon,
-        materials=materials,
-        image=image,
-        core=core,
-    )
-    payload = json.loads(send_prepared(playback))
-    data = payload.get("data", {})
-    entries = data.get("1004", data)
-    model = entries.get(video, {}).get("video_model")
-    if isinstance(model, str):
-        model = json.loads(model)
-    if payload.get("code") != 0 or not isinstance(model, dict):
-        raise RuntimeError("SDK playback model unavailable")
-    return model, playback.headers["User-Agent"]
+    def _resolve_once(self, video):
+        self._reset_core_if_needed()
+        playback = prepare_playback_v5(
+            self.context,
+            video,
+            int(time.time() * 1000),
+            token=self.token,
+            previous_ladon=self.ladon,
+            materials=self.materials,
+            image=self.image,
+            core=self._core,
+        )
+        self.ladon = playback.next_ladon
+        payload = json.loads(send_prepared(playback))
+        data = payload.get("data", {})
+        entries = data.get("1004", data)
+        model = entries.get(video, {}).get("video_model") if isinstance(entries, dict) else None
+        if isinstance(model, str):
+            model = json.loads(model)
+        if payload.get("code") != 0 or not isinstance(model, dict):
+            code = payload.get("code")
+            raise RuntimeError(f"SDK playback model unavailable (code={code})")
+        return model, playback.headers["User-Agent"]
+
+    def resolve(self, video):
+        reused = self.token is not None
+        if not reused:
+            self._bootstrap()
+        try:
+            return self._resolve_once(video)
+        except Exception:
+            if not reused:
+                raise
+            # 会话 token / ladon 可能过期：重建一次会话再试。
+            self.token = None
+            self.ladon = 0
+            self.sdk_core = None
+            self._bootstrap()
+            return self._resolve_once(video)
+
+
+def resolve(video, cache):
+    return SdkSession(cache).resolve(video)
+
+
+def serve(cache):
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    session = SdkSession(cache)
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        req_id = None
+        try:
+            request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError("request must be a JSON object")
+            if "id" in request:
+                req_id = request["id"]
+            cmd = request.get("cmd")
+            if cmd == "quit":
+                reply = {"ok": True}
+                if req_id is not None:
+                    reply["id"] = req_id
+                print(json.dumps(reply, separators=(",", ":")), flush=True)
+                return 0
+            if cmd == "ping":
+                reply = {"ok": True}
+                if req_id is not None:
+                    reply["id"] = req_id
+                print(json.dumps(reply, separators=(",", ":")), flush=True)
+                continue
+            if cmd == "warmup":
+                if session.token is None:
+                    session._bootstrap()
+                reply = {"ok": True, "warmed": True}
+                if req_id is not None:
+                    reply["id"] = req_id
+                print(json.dumps(reply, separators=(",", ":")), flush=True)
+                continue
+            video = str(request.get("video", "")).strip()
+            model, user_agent = session.resolve(video)
+            reply = {"ok": True, "model": model, "userAgent": user_agent}
+        except Exception as error:
+            reply = {
+                "ok": False,
+                "error": f"{type(error).__name__}: {str(error)[:240]}",
+            }
+        if req_id is not None:
+            reply["id"] = req_id
+        print(json.dumps(reply, separators=(",", ":")), flush=True)
+    return 0
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--video", required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--video")
+    target.add_argument("--serve", action="store_true")
     parser.add_argument("--cache", required=True, type=Path)
     args = parser.parse_args()
+    cache = args.cache.resolve()
     try:
-        model, user_agent = resolve(args.video, args.cache)
+        if args.serve:
+            return serve(cache)
+        model, user_agent = resolve(args.video, cache)
         print(json.dumps({
             "ok": True,
             "model": model,

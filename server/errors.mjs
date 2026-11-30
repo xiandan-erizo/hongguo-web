@@ -12,10 +12,13 @@ const STATUS = {
   TOO_BIG: 400,
   // 权限
   PROTECTED: 403,
+  DIRECT_PLAY_ONLY: 403,
   UNAUTHORIZED: 401,
   // 服务端设了 TOKEN、而请求没带（或带错）访问口令：单独一个业务码，前端才能区分
   // 「站点要口令」和「账号登录态失效」——两者都是 401，但只有前者该弹口令输入框。
   TOKEN_REQUIRED: 401,
+  HG_AUTH_EXPIRED: 401,
+  HG_NOT_BOUND: 400,
   USER_EXISTS: 409,
   RATE_LIMITED: 429,
   // 资源

@@ -71,8 +71,19 @@ CREATE TABLE IF NOT EXISTS prefs (
 );
 `;
 
+const MIGRATION_2 = `
+-- 多用户红果官方扫码绑定表：每个站内用户独立绑定一个红果官方 UID 与 AES-256-GCM 加密 Cookie。
+CREATE TABLE IF NOT EXISTS hongguo_accounts (
+  user_id     INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  hg_uid      TEXT NOT NULL UNIQUE,
+  nickname    TEXT NOT NULL DEFAULT '',
+  cookie_enc  TEXT NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+`;
+
 // 版本化迁移：user_version 记录已应用到第几版；新改动只往后追加，别改历史项。
-const MIGRATIONS = [SCHEMA];
+const MIGRATIONS = [SCHEMA, MIGRATION_2];
 
 function migrate(db) {
   const row = db.prepare("PRAGMA user_version").get();

@@ -15,6 +15,7 @@ export function createMonitor({
   threshold = 3,
   webhookUrl = "",
   version = "",
+  directPlay = false,
   log = console,
   fetchImpl = globalThis.fetch,
 } = {}) {
@@ -134,11 +135,25 @@ export function createMonitor({
     state.lastCheckAt = started;
     try {
       const probe = await resolveProbe();
-      // fresh=true 绕过取址缓存，track=true 让失败计入熔断器与 /api/metrics。
-      const stream = await provider.stream(probe.vid, { fresh: true, track: true });
-      const chunk = await stream.chunk(0, 15);
-      const head = Buffer.from(chunk).subarray(4, 8).toString("ascii");
-      if (!(chunk.length >= 8 && head === "ftyp")) throw fail("UPSTREAM_EMPTY", "首块不是 ftyp（" + (head || "空") + "）");
+      if (directPlay && typeof provider.directPlay === "function") {
+        // 直连模式只校验取址元数据，绝不在服务端拉取任何视频字节。
+        const info = await provider.directPlay(probe.vid, 20000);
+        const playable = (info.tiers || []).filter((t) => t && t.url && t.codec !== "vvc");
+        if (playable.length) {
+          state.channel = "official";
+        } else {
+          const compat = typeof provider.compatDirect === "function" ? await provider.compatDirect(probe.vid, 8000) : null;
+          if (!compat || !compat.url) throw fail("UPSTREAM_EMPTY", info.error || "官方与兼容通道均未返回直链");
+          state.channel = compat.channel || "web";
+        }
+      } else {
+        // fresh=true 绕过取址缓存，track=true 让失败计入熔断器与 /api/metrics。
+        const stream = await provider.stream(probe.vid, { fresh: true, track: true });
+        const chunk = await stream.chunk(0, 15);
+        const head = Buffer.from(chunk).subarray(4, 8).toString("ascii");
+        if (!(chunk.length >= 8 && head === "ftyp")) throw fail("UPSTREAM_EMPTY", "首块不是 ftyp（" + (head || "空") + "）");
+        state.channel = stream.channel || "web";
+      }
       state.lastMs = Date.now() - started;
       state.lastOkAt = Date.now();
       state.lastError = "";
@@ -146,7 +161,6 @@ export function createMonitor({
       state.okChecks += 1;
       // 官方通道（official，HEVC 多档）与官网明文通道（web）都算健康；
       // 只有官方失败后回落明文 360P 时才是 degraded——画质降级但能播。
-      state.channel = stream.channel || "web";
       const degraded = state.channel !== "official";
       setStatus(
         degraded ? "degraded" : "ok",

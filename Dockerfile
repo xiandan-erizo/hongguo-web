@@ -3,9 +3,12 @@
 # bookworm 的 ffmpeg 5.1 没有 VVC 解码，转码那几档会直接失败。
 FROM node:22-trixie-slim
 
-# ffmpeg 只用于「VVC 档位服务端转码成 H.264」这一条链路，浏览器自己解不了 VVC。
+# INSTALL_FFMPEG=0（直连模式默认不装 ffmpeg，减小镜像约 300MB 且确保无服务端转码）；
+# 需要服务端 VVC/HEVC 转码时可传 --build-arg INSTALL_FFMPEG=1。
+ARG INSTALL_FFMPEG=0
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg python3 python3-pip \
+ && apt-get install -y --no-install-recommends python3 python3-pip \
+      $([ "$INSTALL_FFMPEG" = "1" ] && echo ffmpeg || true) \
  && rm -rf /var/lib/apt/lists/*
 # 官方 SDK v5 取址（1080P/720P）用 Python + Unicorn 模拟 ARM64 摘要核；requests 负责注册/换 token。
 # Unicorn/pycryptodome 都有官方 manylinux 轮子（amd64/arm64），构建阶段装好即可，运行期只读。

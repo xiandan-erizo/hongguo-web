@@ -29,6 +29,8 @@ import {
   reportReject,
 } from "./breaker.mjs";
 import { fail, headersOf, publicMessage, statusOf } from "./errors.mjs";
+import { normalizeFilterParams, parseSelectorRows, parseFilterCards } from "./filter-catalog.mjs";
+import { parseDanmakuPage } from "./danmaku.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -574,6 +576,465 @@ eq(coded.message, "剧集不存在", "fail 保留消息");
 eq(publicMessage(coded), "剧集不存在", "有业务码时对外透出自身文案");
 eq(publicMessage(fail("UPSTREAM", "")), "内容源暂不可用，请稍后重试", "空消息回落通用文案");
 eq(publicMessage(new Error("内部细节")), "内容源暂不可用，请稍后重试", "无业务码时只给通用文案");
+eq(statusOf("DIRECT_PLAY_ONLY"), 403, "DIRECT_PLAY_ONLY 映射 403");
+
+// ------------------------------------------------ 客户端直连与 CENC 解密器
+
+section("客户端直连模式（DIRECT_PLAY）与 web/cenc-decrypt.js");
+
+const clientCenc = require(path.join(HERE, "..", "web", "cenc-decrypt.js"));
+eq(typeof clientCenc.decryptMp4, "function", "web/cenc-decrypt.js 导出 decryptMp4");
+
+// 构造一个最小可验证的加密 MP4（ftyp + moov(stsd/encv/sinf/frma/schm/tenc + stsz/stsc/stco/senc) + mdat）
+{
+  const testKey = Buffer.from(KEY_HEX, "hex");
+  const sampleIv = Buffer.from("0102030405060708", "hex");
+  const samplePlain = Buffer.from("00000020686576632d6465637279707465642d7061796c6f61642d3132333435", "hex");
+  const fullIv = Buffer.concat([sampleIv, Buffer.alloc(8, 0)]);
+  const cipher = crypto.createCipheriv("aes-128-ctr", testKey, fullIv);
+  const sampleCipher = Buffer.concat([cipher.update(samplePlain), cipher.final()]);
+
+  const ftyp = cencBox("ftyp", Buffer.from("isom", "ascii"), cencU32(0));
+  const frma = cencBox("frma", Buffer.from("hvc1", "ascii"));
+  const schm = cencFullBox("schm", 0, Buffer.from("cenc", "ascii"), cencU32(0x00010000));
+  const tenc = cencFullBox("tenc", 0, Buffer.concat([Buffer.from([0, 0, 1, 8]), Buffer.alloc(16)]));
+  const sinf = cencBox("sinf", frma, schm, cencBox("schi", tenc));
+  const hvcC = cencBox("hvcC", Buffer.from([1, 2, 3, 4]));
+  const encv = cencBox("encv", Buffer.alloc(78), hvcC, sinf);
+  const stsd = cencFullBox("stsd", 0, cencU32(1), encv);
+  const stsz = cencFullBox("stsz", 0, cencU32(sampleCipher.length), cencU32(1));
+  const stsc = cencFullBox("stsc", 0, cencU32(1), cencU32(1), cencU32(1), cencU32(1));
+  const senc = cencFullBox("senc", 0, cencU32(1), sampleIv);
+  // 先用占位 stco 算出 moov 大小，再把真实的 mdat 数据偏移写进去
+  const dummyStco = cencFullBox("stco", 0, cencU32(1), cencU32(0));
+  const buildMoov = (chunkOffset) => {
+    const stco = cencFullBox("stco", 0, cencU32(1), cencU32(chunkOffset));
+    return cencBox("moov", cencBox("trak", cencBox("mdia", cencBox("minf", cencBox("stbl", stsd, stsz, stsc, stco, senc)))));
+  };
+  const moovSize = buildMoov(0).length;
+  const mdatPayloadOff = ftyp.length + moovSize + 8;
+  const encMp4 = Buffer.concat([ftyp, buildMoov(mdatPayloadOff), cencBox("mdat", sampleCipher)]);
+
+  const decrypted = clientCenc.decryptMp4(new Uint8Array(encMp4), KEY_HEX);
+  eq(decrypted.encrypted, true, "客户端 CENC 解密识别出加密轨道");
+  eq(decrypted.codec, "hvc1", "客户端 CENC 解密还原 frma -> hvc1");
+  eq(decrypted.sampleCount, 1, "客户端 CENC 解密样本计数=1");
+  const outBuf = Buffer.from(decrypted.buffer);
+  ok(outBuf.indexOf(Buffer.from("hvc1", "ascii")) > 0, "输出 MP4 含明文 hvc1 编码标识");
+  ok(outBuf.indexOf(Buffer.from("encv", "ascii")) === -1, "输出 MP4 已移除 encv");
+  ok(outBuf.indexOf(Buffer.from("sinf", "ascii")) === -1, "输出 MP4 已移除 sinf");
+  ok(outBuf.indexOf(Buffer.from("senc", "ascii")) === -1, "输出 MP4 已移除 senc");
+  ok(outBuf.indexOf(samplePlain) > 0, "输出 MP4 含完整解密后的样本明文");
+  // 验证 stco 偏移被按 moov 缩容正确修正，且恰好指向 mdat 内的明文样本
+  const stcoAt = outBuf.indexOf(Buffer.from("stco", "ascii"));
+  const fixedOffset = outBuf.readUInt32BE(stcoAt + 12);
+  ok(outBuf.subarray(fixedOffset, fixedOffset + samplePlain.length).equals(samplePlain), "修正后的 stco 偏移精确指向解密样本");
+
+  // 确认 cbcs 加密被拒绝
+  throwsWith(
+    () => clientCenc.decryptMp4(new Uint8Array(buildCbcsHeader()), KEY_HEX),
+    /不支持的加密方案/,
+    "客户端 CENC 解密器拒绝 cbcs 非 cenc 方案"
+  );
+
+  // 验证流式 fMP4 重封装模块（web/fmp4-stream.js）能直接从头信息构建 init + 解密后的 moof/mdat
+  const fmp4Stream = require(path.join(HERE, "..", "web", "fmp4-stream.js"));
+  eq(typeof fmp4Stream.parseMp4Header, "function", "web/fmp4-stream.js 导出 parseMp4Header");
+  eq(typeof fmp4Stream.buildGopFragments, "function", "web/fmp4-stream.js 导出 buildGopFragments");
+  const mdhdBox = cencFullBox("mdhd", 0, cencU32(0), cencU32(0), cencU32(12800), cencU32(512), Buffer.from([0x55, 0xc4, 0, 0]));
+  const hdlrBox = cencFullBox("hdlr", 0, cencU32(0), Buffer.from("vide", "ascii"), Buffer.alloc(12), Buffer.from("Video\0", "ascii"));
+  const sttsBox = cencFullBox("stts", 0, cencU32(1), cencU32(1), cencU32(512));
+  const stssBox = cencFullBox("stss", 0, cencU32(1), cencU32(1));
+  const tkhdBody = Buffer.alloc(80);
+  tkhdBody.writeUInt32BE(1, 8);
+  tkhdBody.writeUInt32BE(0x00010000, 36);
+  tkhdBody.writeUInt32BE(0x00010000, 52);
+  tkhdBody.writeUInt32BE(0x40000000, 68);
+  tkhdBody.writeUInt32BE(1920 << 16, 72);
+  tkhdBody.writeUInt32BE(1080 << 16, 76);
+  const tkhdBox = cencFullBox("tkhd", 3, tkhdBody);
+  const buildStreamMoov = (chunkOffset) => {
+    const stco2 = cencFullBox("stco", 0, cencU32(1), cencU32(chunkOffset));
+    const stbl2 = cencBox("stbl", stsd, sttsBox, stssBox, stsz, stsc, stco2, senc);
+    return cencBox("moov", cencBox("trak", tkhdBox, cencBox("mdia", mdhdBox, hdlrBox, cencBox("minf", stbl2))));
+  };
+  const m2Size = buildStreamMoov(0).length;
+  const m2Off = ftyp.length + m2Size + 8;
+  const encMp4Stream = Buffer.concat([ftyp, buildStreamMoov(m2Off), cencBox("mdat", sampleCipher)]);
+  const parsed = fmp4Stream.parseMp4Header(new Uint8Array(encMp4Stream), encMp4Stream.length);
+  eq(parsed.gops.length, 1, "fmp4-stream 正确切分出 1 个 GOP");
+  eq(parsed.videoTrack.widthFixed >>> 16, 1920, "fmp4-stream 精确读取 tkhd 宽=1920（不误读矩阵 0x40000000）");
+  eq(parsed.videoTrack.heightFixed >>> 16, 1080, "fmp4-stream 精确读取 tkhd 高=1080");
+  ok(Buffer.from(parsed.videoInit).indexOf(Buffer.from("mvex", "ascii")) > 0, "fmp4-stream init 段含 mvex");
+  ok(Buffer.from(parsed.videoInit).indexOf(Buffer.from("hvc1", "ascii")) > 0, "fmp4-stream init 段还原明文 hvc1");
+  const frags = fmp4Stream.buildGopFragments(parsed, 0, new Uint8Array(encMp4Stream), 0, KEY_HEX, 1);
+  ok(Buffer.from(frags.videoSegment).indexOf(Buffer.from("moof", "ascii")) === 4, "fmp4-stream 分片以 moof 开头");
+  ok(Buffer.from(frags.videoSegment).indexOf(samplePlain) > 0, "fmp4-stream 分片内含正确解密的样本明文");
+}
+
+// 验证 DIRECT_PLAY=1 严格拦截服务端视频代理接口，且 /api/play 返回直链
+{
+  const { createServer } = await import("./http.mjs");
+  const { createCatalog } = await import("./catalog.mjs");
+  const fakeSources = {
+    activeId: "hongguo",
+    get: (id) => ({ id: id || "hongguo", name: "红果", type: "builtin" }),
+    list: () => ({ sources: [{ id: "hongguo", name: "红果", type: "builtin" }] }),
+  };
+  const fakeProvider = {
+    async directPlay() {
+      return {
+        tiers: [{
+          key: "1080p", label: "1080P", height: 1080, codec: "hevc", size: 4200000,
+          url: "https://cdn.example.com/1080p.mp4",
+          backupUrls: ["https://cdn2.example.com/1080p.mp4"],
+          contentKeyHex: KEY_HEX,
+        }],
+        expire: 0,
+      };
+    },
+    async compatDirect() {
+      return { url: "https://cdn.example.com/360p.mp4", codec: "h264", keyHex: "", channel: "web" };
+    },
+  };
+  const directCatalog = createCatalog({ provider: fakeProvider, sources: fakeSources, directPlay: true });
+  const playRes = await directCatalog.play("hongguo", { id: "7710505650802920510" });
+  eq(playRes.direct, true, "DIRECT_PLAY /api/play 标记 direct=true");
+  eq(playRes.url, "https://cdn.example.com/1080p.mp4", "DIRECT_PLAY /api/play 返回上游 CDN 直链");
+  eq(playRes.encrypted, true, "DIRECT_PLAY /api/play 标记 encrypted=true");
+  eq(playRes.contentKey, KEY_HEX, "DIRECT_PLAY /api/play 下发 32 位 hex 密钥");
+  ok(playRes.quality.options.every((o) => !String(o.url).startsWith("/api/")), "DIRECT_PLAY 全部清晰度均不走 /api/* 代理");
+
+  const testServer = createServer({
+    provider: fakeProvider,
+    sources: fakeSources,
+    catalog: directCatalog,
+    webDir: path.join(HERE, "..", "web"),
+    token: "",
+    version: "test",
+    directPlay: true,
+  });
+  await new Promise((resolve) => testServer.listen(0, "127.0.0.1", resolve));
+  const { port } = testServer.address();
+  try {
+    const health = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.json());
+    eq(health.directPlay, true, "/health 暴露 directPlay=true");
+    for (const blockedPath of [
+      "/api/stream/7710505650802920510",
+      "/api/tc/7710505650802920510/1080p/index.m3u8",
+      "/api/media?u=https://cdn.example.com/a.mp4",
+      "/api/hls?u=https://cdn.example.com/a.m3u8",
+    ]) {
+      const r = await fetch(`http://127.0.0.1:${port}${blockedPath}`);
+      const body = await r.json();
+      eq(r.status, 403, `DIRECT_PLAY 拦截 ${blockedPath.split("?")[0]} 返回 403`);
+      eq(body.code, "DIRECT_PLAY_ONLY", `DIRECT_PLAY 拦截 ${blockedPath.split("?")[0]} 返回 DIRECT_PLAY_ONLY`);
+    }
+  } finally {
+    await new Promise((resolve) => testServer.close(resolve));
+  }
+}
+
+// ------------------------------------------------ 多用户红果官方扫码与同步
+
+section("多用户红果官方扫码（AES-256-GCM 加密隔离 + 签名与数据解析）");
+{
+  const os = await import("node:os");
+  const { openDb } = await import("./db.mjs");
+  const { UserStore } = await import("./users.mjs");
+  const { parseOfficialFavorites, parseOfficialHistory } = await import("./hongguo-account.mjs");
+  const { signedAccountRequest } = require("./sign/account.cjs");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hg-multiuser-test-"));
+  const testDb = openDb(tmpDir);
+  try {
+    const store = new UserStore(testDb, { dataDir: tmpDir });
+    // 用户 A 首次扫码自动创建账号
+    const loginA = store.bindOrLoginHongguo({ hgUid: "100001", nickname: "测试甲", cookie: "sessionid=aaa_secret_cookie" });
+    eq(loginA.created, true, "新红果用户 A 首次扫码自动建号");
+    eq(loginA.user.hongguo.hgUid, "100001", "用户 A 返回 hgUid");
+    eq(store.getHongguoCookie(loginA.user.id), "sessionid=aaa_secret_cookie", "用户 A Cookie AES-256-GCM 加解密一致");
+    // 确认落库为密文而非明文
+    const rawRow = testDb.prepare("SELECT cookie_enc FROM hongguo_accounts WHERE user_id = ?").get(loginA.user.id);
+    ok(rawRow && !String(rawRow.cookie_enc).includes("aaa_secret_cookie"), "SQLite 中红果 Cookie 为密文存储");
+
+    // 用户 B 独立扫码建号，与用户 A 彻底隔离
+    const loginB = store.bindOrLoginHongguo({ hgUid: "100002", nickname: "测试乙", cookie: "sessionid=bbb_secret_cookie" });
+    eq(loginB.created, true, "新红果用户 B 首次扫码自动建号");
+    ok(loginB.user.id !== loginA.user.id, "多用户 user_id 彼此独立");
+    eq(store.getHongguoCookie(loginB.user.id), "sessionid=bbb_secret_cookie", "用户 B 独立解密出自己的 Cookie");
+    eq(store.getHongguoCookie(loginA.user.id), "sessionid=aaa_secret_cookie", "用户 A Cookie 不受用户 B 影响");
+
+    // 用户 A 再次扫码复用原账号并更新 Cookie
+    const loginA2 = store.bindOrLoginHongguo({ hgUid: "100001", nickname: "测试甲改名", cookie: "sessionid=aaa_v2" });
+    eq(loginA2.created, false, "老红果用户再次扫码不重复建号");
+    eq(loginA2.user.id, loginA.user.id, "老红果用户再次扫码复用同一 user_id");
+    eq(store.getHongguoCookie(loginA.user.id), "sessionid=aaa_v2", "老红果用户 Cookie 已刷新");
+
+    // 不允许把用户 A 的红果号强绑到用户 B
+    let conflictErr = null;
+    try {
+      store.bindOrLoginHongguo({ hgUid: "100001", nickname: "测试甲", cookie: "sessionid=x", currentUserId: loginB.user.id });
+    } catch (e) { conflictErr = e; }
+    eq(conflictErr && conflictErr.code, "USER_EXISTS", "禁止将已绑定的红果号串绑给其他站内用户");
+
+    // 解绑后清除 Cookie 但保留站内用户
+    store.unbindHongguo(loginB.user.id);
+    eq(store.getHongguoCookie(loginB.user.id), "", "解绑后官方 Cookie 已清除");
+    ok(Boolean(store.auth(loginB.token)), "解绑红果不影响原站内会话");
+
+    // 官方签名请求 + 官方收藏/历史解析
+    const signed = signedAccountRequest("/reading/bookapi/bookshelf/video/info/v1/", {}, {
+      device_id: "7000000000000000",
+      iid: "8000000000000000",
+      cdid: "123e4567-e89b-42d3-a456-426614174000",
+    });
+    ok(signed.url.startsWith("https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/bookshelf/video/info/v1/?"), "官方账号接口签名 URL 正确");
+    ok(signed.headers["x-medusa"].length > 80 && signed.headers["x-gorgon"].startsWith("8404"), "官方账号接口签名头完整");
+
+    const parsedFavs = parseOfficialFavorites({
+      code: 0,
+      data: {
+        video_shelf_info: [
+          { series_id: "7710503618658454553", series_title: "测试短剧", collect_time: 1762600000, video_data: { episode_cnt: 78 } },
+        ],
+      },
+    });
+    eq(parsedFavs.length, 1, "官方书架收藏解析成功");
+    eq(parsedFavs[0].remarks, "全78集", "官方书架集数解析正确");
+
+    const parsedHist = parseOfficialHistory({
+      code: 0,
+      data: {
+        data_list: [
+          { book_id_str: "7710503618658454553", series_title: "测试短剧", vid_index: 16, current_play_position: 45000, duration: 120000, read_timestamp_ms: 1762600000000 },
+        ],
+      },
+    });
+    eq(parsedHist.length, 1, "官方 App 历史解析成功");
+    eq(parsedHist[0].epIdx, 15, "官方 App 历史 1-based 集号正确转为 0-based epIdx");
+    eq(parsedHist[0].pos, 45, "官方 App 历史毫秒进度正确转为秒");
+
+    // 90 天 HttpOnly Cookie 持久登录态 + 访问口令免重输（抵御 Safari ITP 7 天清 localStorage）
+    const { createServer } = await import("./http.mjs");
+    const cookieSrv = createServer({
+      provider: {},
+      sources: { activeId: "hongguo", list: () => ({ sources: [{ id: "hongguo", name: "红果", type: "builtin" }] }), get: () => ({ id: "hongguo" }) },
+      catalog: {},
+      users: store,
+      webDir: path.join(HERE, "..", "web"),
+      token: "site_secret_tok",
+      version: "test",
+      directPlay: true,
+    });
+    await new Promise((resolve) => cookieSrv.listen(0, "127.0.0.1", resolve));
+    const cPort = cookieSrv.address().port;
+    try {
+      const h0 = await fetch(`http://127.0.0.1:${cPort}/health`).then((r) => r.json());
+      eq(h0.tokenRequired, true, "/health 报告 tokenRequired=true");
+      eq(h0.tokenValid, false, "无 Cookie/Header 时 /health tokenValid=false");
+      eq(h0.hasSessionCookie, false, "无 Cookie 时 /health hasSessionCookie=false");
+
+      // 带 Authorization 注册：应同时下发 90 天 HttpOnly hg_site_token 与 hg_user_sid Cookie
+      const regRes = await fetch(`http://127.0.0.1:${cPort}/api/auth/register`, {
+        method: "POST",
+        headers: { Authorization: "Bearer site_secret_tok", "Content-Type": "application/json", "X-Forwarded-Proto": "https" },
+        body: JSON.stringify({ username: "cookie_tester", password: "password123" }),
+      });
+      eq(regRes.status, 200, "注册接口返回 200");
+      const setCookies = regRes.headers.getSetCookie ? regRes.headers.getSetCookie() : [];
+      const siteCk = setCookies.find((c) => c.startsWith("hg_site_token="));
+      const userCk = setCookies.find((c) => c.startsWith("hg_user_sid="));
+      ok(Boolean(siteCk) && siteCk.includes("HttpOnly") && siteCk.includes("Secure") && siteCk.includes("Max-Age=7776000"), "下发 90 天 HttpOnly Secure 访问口令 Cookie");
+      ok(Boolean(userCk) && userCk.includes("HttpOnly") && userCk.includes("Secure") && userCk.includes("Max-Age=7776000"), "下发 90 天 HttpOnly Secure 登录态 Cookie");
+
+      // 模拟 Safari 清空 localStorage：不带 Authorization 与 X-Auth-Token，仅凭 Cookie 访问 /health 与 /api/auth/me
+      const cookieHdr = [siteCk.split(";")[0], userCk.split(";")[0]].join("; ");
+      const h1 = await fetch(`http://127.0.0.1:${cPort}/health`, { headers: { Cookie: cookieHdr } }).then((r) => r.json());
+      eq(h1.tokenValid, true, "仅凭 HttpOnly Cookie 访问 /health 返回 tokenValid=true");
+      eq(h1.hasSessionCookie, true, "仅凭 HttpOnly Cookie 访问 /health 返回 hasSessionCookie=true");
+
+      const meRes = await fetch(`http://127.0.0.1:${cPort}/api/auth/me`, { headers: { Cookie: cookieHdr } });
+      eq(meRes.status, 200, "仅凭 HttpOnly Cookie 访问 /api/auth/me 成功恢复登录态");
+      const meData = await meRes.json();
+      eq(meData.user.username, "cookie_tester", "Cookie 自动恢复的用户名一致");
+
+      // 退出登录应清除 hg_user_sid Cookie 并销毁数据库会话
+      const outRes = await fetch(`http://127.0.0.1:${cPort}/api/auth/logout`, { method: "POST", headers: { Cookie: cookieHdr } });
+      eq(outRes.status, 200, "Cookie 退出登录返回 200");
+      const outCookies = outRes.headers.getSetCookie ? outRes.headers.getSetCookie() : [];
+      ok(outCookies.some((c) => c.startsWith("hg_user_sid=") && c.includes("Max-Age=0")), "退出登录清除 hg_user_sid Cookie");
+      const meAfter = await fetch(`http://127.0.0.1:${cPort}/api/auth/me`, { headers: { Cookie: cookieHdr } });
+      eq(meAfter.status, 401, "退出登录后旧 Cookie 无法再通过认证");
+    } finally {
+      await new Promise((resolve) => cookieSrv.close(resolve));
+    }
+
+    // 强制登录后观看（REQUIRE_LOGIN=1，无站点 TOKEN）
+    const loginGateSrv = createServer({
+      provider: {},
+      sources: { activeId: "hongguo", list: () => ({ sources: [{ id: "hongguo", name: "红果", type: "builtin" }] }), get: () => ({ id: "hongguo" }) },
+      catalog: { async home() { return { classes: [], items: [{ id: "1", title: "剧" }], hasMore: false }; } },
+      users: store,
+      webDir: path.join(HERE, "..", "web"),
+      token: "",
+      requireLogin: true,
+      version: "test",
+      directPlay: true,
+    });
+    await new Promise((resolve) => loginGateSrv.listen(0, "127.0.0.1", resolve));
+    const lgPort = loginGateSrv.address().port;
+    try {
+      const gh0 = await fetch(`http://127.0.0.1:${lgPort}/health`).then((r) => r.json());
+      eq(gh0.tokenRequired, false, "REQUIRE_LOGIN 模式下无需站点 TOKEN");
+      eq(gh0.loginRequired, true, "/health 暴露 loginRequired=true");
+      eq(gh0.loggedIn, false, "未登录时 /health loggedIn=false");
+
+      const blockedHome = await fetch(`http://127.0.0.1:${lgPort}/api/home`);
+      eq(blockedHome.status, 401, "REQUIRE_LOGIN 未登录访问 /api/home 返回 401");
+      const blockedSources = await fetch(`http://127.0.0.1:${lgPort}/api/sources`);
+      eq(blockedSources.status, 401, "REQUIRE_LOGIN 未登录访问 /api/sources 返回 401");
+
+      // 凭有效用户登录后放行内容接口
+      const loginRes = await fetch(`http://127.0.0.1:${lgPort}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "cookie_tester", password: "password123" }),
+      });
+      eq(loginRes.status, 200, "REQUIRE_LOGIN 允许未登录用户调用 /api/auth/login");
+      const ck = (loginRes.headers.getSetCookie ? loginRes.headers.getSetCookie() : []).find((c) => c.startsWith("hg_user_sid="));
+      ok(Boolean(ck), "REQUIRE_LOGIN 登录成功下发 hg_user_sid Cookie");
+      const sid = ck.split(";")[0];
+
+      const gh1 = await fetch(`http://127.0.0.1:${lgPort}/health`, { headers: { Cookie: sid } }).then((r) => r.json());
+      eq(gh1.loggedIn, true, "携带有效登录 Cookie 时 /health loggedIn=true");
+      const okHome = await fetch(`http://127.0.0.1:${lgPort}/api/home`, { headers: { Cookie: sid } });
+      eq(okHome.status, 200, "登录后凭 Cookie 正常访问 /api/home");
+
+      const renRes = await fetch(`http://127.0.0.1:${lgPort}/api/auth/profile`, {
+        method: "PUT",
+        headers: { Cookie: sid, "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "咸蛋erizo" }),
+      });
+      eq(renRes.status, 200, "PUT /api/auth/profile 修改用户名返回 200");
+      const renData = await renRes.json();
+      eq(renData.user.username, "咸蛋erizo", "修改后的用户名正确返回");
+
+      const longNick = store.bindOrLoginHongguo({ hgUid: "1347354337486999", nickname: "用户6912655563611", cookie: "sessionid=abc123" });
+      eq(longNick.user.username, "用户6912655563611", "15 位红果默认昵称不再被截断为 14 位");
+    } finally {
+      await new Promise((resolve) => loginGateSrv.close(resolve));
+    }
+  } finally {
+    try { testDb.close(); } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ------------------------------------------------ 多维分类筛选 & 官方弹幕
+
+section("多维分类筛选（filter-catalog）与官方弹幕（danmaku）");
+
+{
+  const { signedMetadataRequest } = require("./sign/account.cjs");
+  const sm = signedMetadataRequest("/reading/distribution/category/landpage/v/", {}, { req_scene: "default" });
+  ok(sm.url.startsWith("https://api5-normal-sinfonlineb.fqnovel.com/reading/distribution/category/landpage/v/?"), "signedMetadataRequest 生成正确域名与路径");
+  ok(Boolean(sm.headers["x-gorgon"]) && Boolean(sm.headers["x-medusa"]) && Boolean(sm.headers["x-ss-stub"]), "signedMetadataRequest 附带 Gorgon/Medusa/X-SS-Stub 签名头");
+
+  const norm = normalizeFilterParams({ genre: "comic_series", theme: "1105", sort: "bad value!", status: "2" });
+  eq(norm.genre, "comic_series", "normalizeFilterParams 保留合法 genre");
+  eq(norm.theme, "1105", "normalizeFilterParams 保留合法 theme");
+  eq(norm.sort, "", "normalizeFilterParams 拦截非法字符");
+  eq(norm.status, "2", "normalizeFilterParams 保留合法 status");
+
+  const rows = parseSelectorRows([
+    { type: "genre", items: [{ selector_item_id: "short_play", show_name: "真人剧" }, { selector_item_id: "comic_series", show_name: "漫剧" }] },
+    { type: "category_dim_theme", items: [{ selector_item_id: "1105", show_name: "都市" }] },
+    { type: "unknown_dim", items: [{ selector_item_id: "x", show_name: "忽略" }] },
+  ], norm);
+  eq(rows.length, 2, "parseSelectorRows 过滤未知维度并保留已知维度");
+  eq(rows[0].allLabel, "全部体裁", "genre 映射为「全部体裁」");
+  eq(rows[0].selected, "comic_series", "genre 正确标记当前选中项");
+  eq(rows[1].allLabel, "全部主题", "category_dim_theme 映射为「全部主题」");
+  eq(rows[1].items[0].selected, true, "theme 子项正确标记 selected");
+
+  const cards = parseFilterCards([
+    {
+      series_id: "7710503618658454553",
+      title: "出租车诡事",
+      cover: "https://p3-reading-sign.fqnovelpic.com/novel-pic/abc123~tplv-noop.heic?x=1",
+      episode_cnt: 60,
+      tag_info: { text: "爆剧" },
+      sub_title_list: [
+        { content: "1635万", data_type: 27 },
+        { content: "惊悚", data_type: 3 },
+      ],
+    },
+  ]);
+  eq(cards.length, 1, "parseFilterCards 解析剧集卡片");
+  eq(cards[0].heat, "1635万", "parseFilterCards 提取火焰热度（data_type=27）");
+  eq(cards[0].genreTag, "惊悚", "parseFilterCards 提取题材副标（data_type=3）");
+  eq(cards[0].badge, "爆剧", "parseFilterCards 提取爆剧/首发角标");
+  eq(cards[0].cover, "https://p3-novel.byteimg.com/novel-pic/abc123~tplv-shrink:640:0.image", "parseFilterCards 将 .heic 封面转为通用 .image");
+
+  const dmSign = require("./sign/danmaku-sign.cjs");
+  const q = dmSign.buildQuery({ stampMs: 1760000000000, deviceId: dmSign.newDeviceId(), installId: dmSign.newDeviceId() });
+  const dmHdrs = dmSign.signCommentHeaders({
+    rawQuery: q,
+    bodyBytes: Buffer.from('{"a":1}', "utf8"),
+    stamp: 1760000000,
+    nonce: crypto.randomBytes(dmSign.NONCE_BYTES),
+  });
+  ok(/^8404/.test(dmHdrs["X-Gorgon"] || ""), "danmaku-sign 生成有效 X-Gorgon 签名");
+  ok(Boolean(dmHdrs["X-Argus"]) && Boolean(dmHdrs["X-Ladon"]), "danmaku-sign 生成 X-Argus 与 X-Ladon 签名");
+
+  const parsedDm = parseDanmakuPage({
+    data: {
+      extra: { next_query_danmaku_list_time: "18500" },
+      common_list_info: { has_more: true, cursor: '{"end_offset_time":21000}' },
+      data_list: [
+        {
+          comment: {
+            common: { group_id: "7710505458045291545", status: 1, content: { text: "太好看了[爱慕]", color: "#FFAA00" } },
+            expand: { offset_time: 1234 },
+          },
+        },
+        {
+          comment: {
+            common: { group_id: "7710505458045291545", status: 0, content: { text: "已屏蔽弹幕" } },
+            expand: { offset_time: 2000 },
+          },
+        },
+        {
+          comment: {
+            common: { group_id: "9999999999999999999", status: 1, content: { text: "其他集弹幕" } },
+            expand: { offset_time: 3000 },
+          },
+        },
+      ],
+    },
+  }, "7710505458045291545");
+  eq(parsedDm.items.length, 1, "parseDanmakuPage 仅保留当前 vid 且 status=1 的弹幕");
+  eq(parsedDm.items[0].text, "太好看了[爱慕]", "parseDanmakuPage 保留弹幕正文");
+  eq(parsedDm.items[0].color, "#FFAA00", "parseDanmakuPage 归一颜色");
+  eq(parsedDm.items[0].timeRaw, 1234, "parseDanmakuPage 解析毫秒偏移时间");
+  eq(parsedDm.nextMs, 21000, "parseDanmakuPage 取较大游标作为下窗起点");
+
+  // 客户端 GPU 画质增强模块（web/video-enhance.js）离线单测
+  const vm = await import("node:vm");
+  const enhCode = fs.readFileSync(path.join(HERE, "..", "web", "video-enhance.js"), "utf8");
+  const enhCtx = { window: {}, globalThis: {} };
+  enhCtx.window = enhCtx;
+  enhCtx.globalThis = enhCtx;
+  vm.runInNewContext(enhCode, enhCtx);
+  const HE = enhCtx.HongguoEnhance;
+  ok(Boolean(HE) && Array.isArray(HE.MODES) && HE.MODES.length === 4, "HongguoEnhance 暴露 4 种画质增强模式");
+  eq(HE.normalizeSettings({ mode: "cas", strength: 120 }).strength, 100, "画质增强强度上限钳位至 100");
+  eq(HE.normalizeSettings({ mode: "invalid", strength: -5 }).mode, "original", "非法画质增强模式回落原画");
+  const k60 = HE.sharpenKernel(60);
+  eq(k60.length, 9, "锐化卷积核为 3×3 矩阵");
+  ok(Math.abs(k60.reduce((a, b) => a + b, 0) - 1) < 1e-9, "锐化卷积核权重和恒等于 1（不改变整体亮度）");
+}
 
 // ------------------------------------------------------------------- 汇总
 

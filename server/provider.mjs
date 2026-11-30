@@ -629,6 +629,94 @@ export const provider = {
       return { tiers: [], expire: 0, error: message };
     }
   },
+  // 客户端直连播放：返回带上游直链与 CENC 十六进制密钥的全部官方档位；
+  // 服务端只拉取极小 JSON 元数据，绝不触碰任何视频字节。
+  async directPlay(id, timeoutMs = 30000) {
+    const wait = acquire(BREAKERS.official);
+    if (wait) return { tiers: [], expire: 0, error: `上游限流，${wait} 秒后重试` };
+    const totalBudget = Math.max(8000, Number(timeoutMs) || 30000);
+    const deadline = Date.now() + totalBudget;
+    let lastError = null;
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const left = deadline - Date.now();
+        const budget = attempt === 0 ? Math.max(3000, left) : Math.max(2000, left);
+        try {
+          const info = await withTimeout(official.info(String(id)), budget, "清晰度直链查询超时");
+          reportOk(BREAKERS.official);
+          return {
+            tiers: info.tiers.map((tier) => ({
+              key: tier.key,
+              label: tier.label,
+              height: tier.height,
+              width: tier.width || 0,
+              codec: tier.codec,
+              size: tier.size || 0,
+              bitrate: tier.bitrate || 0,
+              url: tier.url,
+              backupUrls: Array.isArray(tier.backupUrls) ? tier.backupUrls : [],
+              contentKeyHex: Buffer.isBuffer(tier.contentKey) ? tier.contentKey.toString("hex") : "",
+            })),
+            expire: info.expire,
+            duration: info.duration || 0,
+          };
+        } catch (error) {
+          lastError = error;
+          const message = String((error && error.message) || error);
+          if (!isTransientNetworkError(message)) break;
+          if (attempt === 0) METRICS.qualityRetries += 1;
+          if (deadline - Date.now() < 1500) break;
+        }
+      }
+      throw lastError || new Error("清晰度直链查询失败");
+    } catch (error) {
+      const message = String((error && error.message) || error);
+      if (isUpstreamRejection(message)) reportReject(BREAKERS.official, message);
+      else releaseProbe(BREAKERS.official);
+      return { tiers: [], expire: 0, error: message };
+    }
+  },
+  // 客户端直连 360P 兼容档（H.264）：只调用 resolveStream 拿直链，不调用 prepareHeader/remoteRange，
+  // 确保零视频字节经由服务端下载。
+  async compatDirect(id, timeoutMs = 6000) {
+    const waitCompat = acquire(BREAKERS.compat);
+    if (waitCompat) return null;
+    try {
+      const stream = await withTimeout(api.resolveStream(String(id), "auto"), timeoutMs, "兼容线路查询超时");
+      if (!stream || !/^https?:\/\//i.test(String(stream.url || ""))) {
+        releaseProbe(BREAKERS.compat);
+        return null;
+      }
+      reportOk(BREAKERS.compat);
+      return {
+        url: String(stream.url),
+        codec: stream.codec || "h264",
+        keyHex: Buffer.isBuffer(stream.key) ? stream.key.toString("hex") : "",
+        channel: stream.channel || "web",
+      };
+    } catch (error) {
+      const message = String((error && error.message) || error);
+      if (isUpstreamRejection(message)) reportReject(BREAKERS.compat, message);
+      else releaseProbe(BREAKERS.compat);
+      return null;
+    }
+  },
+  close() {
+    if (typeof official.close === "function") official.close();
+  },
+  warmupSdk() {
+    if (typeof official.warmup === "function") return official.warmup();
+    return Promise.resolve(false);
+  },
+  async deviceIdentity() {
+    const id = await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE });
+    return { device_id: String(id.device_id), iid: String(id.iid), cdid: crypto.randomUUID() };
+  },
+  async rotateDeviceIdentity(reason = "account-risk") {
+    const res = await devices.rotate(reason);
+    const id = (res && res.rotated && res.identity) ? res.identity : await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE });
+    return { device_id: String(id.device_id), iid: String(id.iid), cdid: crypto.randomUUID() };
+  },
   // 节点/模型失效时清掉这一集的取址缓存，下一次 stream() 会重新走上游取址（A3 首块校验失败时调用）。
   // 只清这一集，不动 pageCache/appSearchCache：那两类与播放地址无关。
   invalidate(id) {

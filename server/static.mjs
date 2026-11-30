@@ -74,10 +74,13 @@ export function createStaticHandler(webDir) {
       return res.end();
     }
 
+    const ext = path.extname(real).toLowerCase();
+    const extraHeaders = ext === ".html" ? { "permissions-policy": "geolocation=()" } : {};
     res.writeHead(200, {
-      "content-type": MIME[path.extname(real).toLowerCase()] || "application/octet-stream",
+      "content-type": MIME[ext] || "application/octet-stream",
       "content-length": stat.size,
       ...cacheHeaders,
+      ...extraHeaders,
     });
     if (req.method === "HEAD") return res.end();
     // 流式发送：大文件（hls.js 300KB、图标）不再整份进内存。
