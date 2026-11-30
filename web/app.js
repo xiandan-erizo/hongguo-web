@@ -1420,8 +1420,6 @@
       state.source = r.active || (state.sources[0] && state.sources[0].id) || '';
       var sel = $('sourceSelect'); sel.textContent = '';
       state.sources.forEach(function (s) {
-        // 示例/模板源不进入日常下拉，避免用户误选到空源（它们仍保留在源管理面板）。
-        if (s.id === 'template' || s.id === 'maccms') return;
         var o = document.createElement('option'); o.value = s.id;
         o.textContent = s.name + (s.type === 'builtin' ? '' : ' · JS') + '  v' + s.version;
         if (s.id === state.source) o.selected = true;
@@ -1697,10 +1695,8 @@
   }
 
   // ---- 多源聚合搜索：并发请求各源，谁先返回先展示，慢源不阻塞整体 ----
-  // 模板/示例源固定排除，避免把「示例剧」和 example.com 的 404 噪音带进聚合结果。
-  var AGG_SKIP = { template: 1, maccms: 1 };
   function aggSources() {
-    return (state.sources || []).filter(function (s) { return s && s.id && !AGG_SKIP[s.id]; });
+    return (state.sources || []).filter(function (s) { return s && s.id; });
   }
 
   function aggNote() {
@@ -2789,7 +2785,7 @@
   // 没有同剧候选时，让用户从其它源里选一个，切源后按剧名重新搜索（不同源剧 id 不通用）。
   function chooseSourceForCurrentDrama(d) {
     var list = (state.sources || []).filter(function (s) {
-      return s && s.id && s.id !== state.viewSource && s.id !== '__all' && s.id !== 'template' && s.id !== 'maccms';
+      return s && s.id && s.id !== state.viewSource && s.id !== '__all';
     });
     if (!list.length) { toast('没有其他可用数据源'); return; }
     var names = list.map(function (s, i) { return (i + 1) + '. ' + (s.name || s.id); }).join('\n');
@@ -5615,7 +5611,6 @@
       errTag.title = s.lastError;
       tags.appendChild(errTag);
     }
-    if (s.id === 'template' || s.id === 'maccms') tags.appendChild(tag('示例', 'warn'));
     if (s.id === activeId) tags.appendChild(tag('使用中', 'on'));
     info.appendChild(name); info.appendChild(idEl); info.appendChild(tags);
     head.appendChild(info);

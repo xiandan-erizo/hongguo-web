@@ -13,8 +13,6 @@ const HOME_STALE_MS = 6 * 60 * 60 * 1000;
 const HOME_CACHE_MAX = 16;
 const TIMEOUT_SEARCH = 60000;
 const TIMEOUT_AGGREGATE = 12000; // 聚合搜索单源上限：慢源不拖住整体
-// 模板/示例源不参与聚合，避免「示例剧」和 example.com 404 污染结果。
-const AGGREGATE_SKIP = new Set(["template", "maccms"]);
 const RECOMMEND_PER_PAGE = 24;
 // 翻页硬上限：任何列表翻到第 MAX_PAGE 页一律视为「没有下一页」。
 // 「本页有数据/本页条数 >= 24 就算还有下一页」这类恒真启发式是无限滚动的根源，统一在这里兜住。
@@ -24,8 +22,7 @@ const SEARCH_FALLBACK_REASON = "该源未按关键词检索，以下为源返回
 // 翻页记忆：同一「源 + 列表 + 关键词」记住各页 id，用来判断本页是否真的在推进。
 const PAGE_MEMORY_MAX = 64;
 const PAGE_MEMORY_PAGES = 8;
-// 跨源降级：主源取不到流时按剧名去其它源找同一部剧（模板/示例源不参与）。
-const FALLBACK_SKIP = new Set(["template", "maccms"]);
+// 跨源降级：主源取不到流时按剧名去其它源找同一部剧。
 const FALLBACK_TIMEOUT = 12000;
 const FALLBACK_MAX = 3;
 const FALLBACK_MIN_SCORE = 0.62;
@@ -894,7 +891,7 @@ export function createCatalog({ provider, sources, directPlay = false }) {
     const base = await withTimeout(detail(entry.id, targetId), 30000, "详情加载超时");
     const title = String(base.title || "").trim();
     if (!title) throw fail("EMPTY", "无法确定剧名，不能自动换源");
-    const others = sources.list().sources.filter((item) => item.id !== entry.id && !FALLBACK_SKIP.has(item.id));
+    const others = sources.list().sources.filter((item) => item.id !== entry.id);
     const found = await Promise.all(
       others.map(async (item) => {
         try {
@@ -935,7 +932,7 @@ export function createCatalog({ provider, sources, directPlay = false }) {
   async function searchAll(keyword, page = 1) {
     const pageNo = Number(page) || 1;
     const groups = await Promise.all(
-      sources.list().sources.filter((source) => !AGGREGATE_SKIP.has(source.id)).map(async (source) => {
+      sources.list().sources.map(async (source) => {
         const started = Date.now();
         const kw = String(keyword == null ? "" : keyword);
         try {
