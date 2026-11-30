@@ -447,6 +447,7 @@
       });
       video.addEventListener('pause', function () {
         cancelLoop();
+        if (video.dataset && video.dataset.switching === '1') return;
         if (active && settings.mode !== 'original' && !comparing) drawOneFrame();
       });
       video.addEventListener('seeking', function () {

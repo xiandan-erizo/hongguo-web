@@ -845,14 +845,47 @@
     return attempt(null);
   }
 
+  function scheduleIdleStep(fn) {
+    if (typeof requestIdleCallback === 'function') {
+      requestIdleCallback(function () { try { fn(); } catch (e) {} }, { timeout: 500 });
+    } else {
+      setTimeout(function () { try { fn(); } catch (e) {} }, 24);
+    }
+  }
+
+  function warmHeadEntry(entry, opt) {
+    if (!entry || entry.warming || entry.parsed) return;
+    entry.warming = true;
+    scheduleIdleStep(function () {
+      if (!entry.bytes) return;
+      var p = parseMp4Header(entry.bytes, entry.total);
+      if (!p || p.needMore || p.moovMissing) return;
+      entry.parsed = p;
+      // 在空闲帧进一步把首个 GOP 的音视频分片提前完成 AES-128-CTR 解密与 moof/mdat 封装，
+      // 切集落地瞬间直接 appendBuffer 零主线程解密阻塞。
+      if (opt && opt.contentKey && p.gops && p.gops.length && p.gops[0].byteEnd <= entry.bytes.length) {
+        scheduleIdleStep(function () {
+          if (entry.gop0 || !entry.parsed) return;
+          entry.gop0 = buildGopFragments(entry.parsed, 0, entry.bytes, 0, opt.contentKey, 1);
+        });
+      }
+    });
+  }
+
   function prefetchHead(opt, signal) {
     if (!opt || !opt.url) return Promise.resolve(null);
     var key = headCacheKey(opt);
-    if (headCache.has(key)) return Promise.resolve(headCache.get(key));
+    if (headCache.has(key)) {
+      var hit = headCache.get(key);
+      warmHeadEntry(hit, opt);
+      return Promise.resolve(hit);
+    }
     var urls = [opt.url].concat(opt.backupUrls || []);
     return fetchRangeFromCdns(urls, 0, INITIAL_RANGE_BYTES - 1, signal).then(function (res) {
-      putHeadCache(key, { bytes: res.bytes, total: res.total, url: res.url, at: Date.now() });
-      return headCache.get(key);
+      var entry = { bytes: res.bytes, total: res.total, url: res.url, at: Date.now(), parsed: null, gop0: null, warming: false };
+      putHeadCache(key, entry);
+      warmHeadEntry(entry, opt);
+      return entry;
     });
   }
 
@@ -1111,10 +1144,15 @@
           chain = chain.then(function () {
             if (destroyed || myGen !== fetchGen) return;
             var gop = parsed.gops[gIdx];
-            var vSeg = buildTrackFragment(parsed.videoTrack, gop.vStart, gop.vEnd, chunk.bytes, chunk.start, rk, seqNum);
-            var aSeg = (parsed.audioTrack && gop.aEnd > gop.aStart)
-              ? buildTrackFragment(parsed.audioTrack, gop.aStart, gop.aEnd, chunk.bytes, chunk.start, rk, seqNum)
+            var pre = (gIdx === 0 && seqNum === 1 && chunk.start === 0 && cachedHead && cachedHead.gop0 && cachedHead.gop0.videoSegment)
+              ? cachedHead.gop0
               : null;
+            var vSeg = pre ? pre.videoSegment : buildTrackFragment(parsed.videoTrack, gop.vStart, gop.vEnd, chunk.bytes, chunk.start, rk, seqNum);
+            var aSeg = pre
+              ? pre.audioSegment
+              : ((parsed.audioTrack && gop.aEnd > gop.aStart)
+                ? buildTrackFragment(parsed.audioTrack, gop.aStart, gop.aEnd, chunk.bytes, chunk.start, rk, seqNum)
+                : null);
             seqNum += 1;
             return Promise.all([
               appendToSB(videoSB, vSeg),
@@ -1207,7 +1245,9 @@
       if (destroyed) return null;
       if (r.url) preferredUrl = r.url;
       onStatus(45, '正在解析索引并建立流式通道…');
-      var p = parseMp4Header(r.bytes, r.total);
+      var p = (cachedHead && cachedHead.parsed && cachedHead.bytes === r.bytes)
+        ? cachedHead.parsed
+        : parseMp4Header(r.bytes, r.total);
       if (p.moovMissing) {
         triggerFallback('MP4 索引不在文件头部');
         return null;

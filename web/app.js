@@ -2060,24 +2060,30 @@
     if (!recovering) state.falseEndRecovered = false; // 换集/手动重播才重置；自动恢复保留一次性标志
     state.lastPos = Math.max(0, Math.floor(startAt || 0));
     state.line = lineIdx; state.epIdx = epIdx;
-    markActiveEp(lineIdx, epIdx);
-    $('pTitle').textContent = (d.title || '');
-    if (typeof syncReelOverlay === 'function') syncReelOverlay();
-    if (typeof clearDanmaku === 'function') clearDanmaku();
-    if (typeof loadEpisodeDanmaku === 'function') loadEpisodeDanmaku(String(d.id || ''), String(ep.id || ''));
-    histTouch({
-      source: state.viewSource, id: d.id, title: d.title, cover: d.cover,
-      lineIdx: lineIdx, lineName: line.name, epIdx: epIdx, epName: ep.name,
-      // 时长沿用历史里已有的值：换集时写 0 会把续播条百分比和「剩余 xx 分钟」全部打乱。
-      pos: Math.max(0, Math.floor(startAt || 0)),
-      dur: (histGet(state.viewSource, d.id) || {}).dur || 0
-    });
-    updateResumeBar(d);
-    // 预取命中：同一集刚在临近片尾时抓过 /api/play，直接复用响应，省掉一次取址往返。
     var playKey = episodePlayKey(lineIdx, epIdx);
     var prefetched = readPrefetchedPlay(playKey);
+    var playerOpen = !$('player').classList.contains('hidden');
+    $('pTitle').textContent = (d.title || '');
+    // 预取已命中时 openPlayer 会紧接着同步执行一次 syncReelOverlay，跳过重复 DOM 更新
+    if (!prefetched && typeof syncReelOverlay === 'function') syncReelOverlay();
+    if (typeof clearDanmaku === 'function') clearDanmaku();
     if (!autoNext && !prefetched) toast('正在解析播放地址…');
     var mySeq = ++playSeq;
+    // 将百集选集 DOM 遍历、localStorage 序列化写盘与弹幕拉取移出切集首帧关键路径
+    var runSideEffects = function () {
+      if (mySeq !== playSeq || state.detail !== d) return;
+      markActiveEp(lineIdx, epIdx);
+      if (typeof loadEpisodeDanmaku === 'function') loadEpisodeDanmaku(String(d.id || ''), String(ep.id || ''));
+      histTouch({
+        source: state.viewSource, id: d.id, title: d.title, cover: d.cover,
+        lineIdx: lineIdx, lineName: line.name, epIdx: epIdx, epName: ep.name,
+        pos: Math.max(0, Math.floor(startAt || 0)),
+        dur: (histGet(state.viewSource, d.id) || {}).dur || 0
+      });
+      updateResumeBar(d);
+    };
+    if (playerOpen) setTimeout(runSideEffects, 60);
+    else runSideEffects();
     (prefetched ? Promise.resolve(prefetched) : api('/api/play', { source: state.viewSource, flag: line.flag, id: ep.id })).then(function (r) {
       // 过期响应（用户又点了别的集/关了播放器）直接丢弃，避免「点 A 播 B」。
       if (mySeq !== playSeq || state.detail !== d) return;
@@ -3761,7 +3767,7 @@
       syncReelMuteBtn();
       setDanmakuPaused(false);
       syncMediaSession();
-      // 画中画模式立即把下一集预解密进本地 Blob，保证后台小窗无缝连播；普通模式 1.5s 后轻预热前 512KB
+      // 画中画模式立即把下一集预解密进本地 Blob；普通模式起播 350ms 即预取下一集首段 512KB 并空闲预解 GOP 0，保证秒划秒开
       var tk = state.playToken;
       if (isInPip()) {
         if (activeMseSession && typeof activeMseSession.setBufferAhead === 'function') activeMseSession.setBufferAhead(300);
@@ -3769,7 +3775,13 @@
       } else {
         setTimeout(function () {
           if (tk === state.playToken && !$('player').classList.contains('hidden')) prefetchNext();
-        }, 1500);
+        }, 350);
+        setTimeout(function () {
+          var prevIdx = (state.epIdx || 0) - 1;
+          if (tk === state.playToken && prevIdx >= 0 && !$('player').classList.contains('hidden')) {
+            prefetchEpisode(state.line, prevIdx, { metaOnly: true });
+          }
+        }, 1200);
       }
     });
     v.addEventListener('seeking', function () { seekResetDanmaku(v.currentTime || 0); });
@@ -3799,6 +3811,7 @@
     });
     v.addEventListener('pause', function () {
       setDanmakuPaused(true);
+      if (reelSwitching) return;
       saveProgress(v);
       if ($('reelPlayIcon') && !v.seeking && !v.ended && !$('player').classList.contains('hidden')) {
         $('reelPlayIcon').classList.remove('hidden');
@@ -4095,21 +4108,23 @@
 
   function prefetchEpisode(lineIdx, targetIdx, opts) {
     var forPip = !!(opts && opts.forPip) || isInPip();
+    var metaOnly = !!(opts && opts.metaOnly) && !forPip;
     if ($('player').classList.contains('hidden')) return;
     var d = state.detail; if (!d) return;
     var line = d.lines[lineIdx]; if (!line) return;
     var ep = line.episodes[targetIdx]; if (!ep) return;
-    // 用户开了省流量模式就别预取。
     if (navigator.connection && navigator.connection.saveData) return;
     var key = episodePlayKey(lineIdx, targetIdx);
     var cached = prefetchCache.get(key);
     if (cached && cached.play && (Date.now() - cached.at) < PREFETCH_TTL) {
-      // 刚切入小窗时若下一集只缓存了 512KB 头，升级为整集本地 Blob 便于后台小窗秒切连播
       if (forPip) {
         var opt0 = prefetchOptionFor(cached.play);
         if (opt0 && opt0.direct && opt0.encrypted && opt0.contentKey && !directBlobCache.get(directCacheKey(opt0))) {
           warmPrefetchUrl(opt0, cached.play.type, key, true);
         }
+      } else if (!metaOnly && !cached.warmed) {
+        cached.warmed = true;
+        warmPrefetchUrl(prefetchOptionFor(cached.play), cached.play.type, key, false);
       }
       return;
     }
@@ -4117,12 +4132,10 @@
     prefetchKey = key;
     api('/api/play', { source: state.viewSource, flag: line.flag, id: ep.id }).then(function (r) {
       if (!r || !r.url) { if (prefetchKey === key) prefetchKey = ''; return; }
-      // 先缓存完整响应：切集时 playEpisode 直接用它，连 /api/play 都不再打一次。
-      prefetchCache.set(key, { at: Date.now(), play: r, url: r.url });
+      prefetchCache.set(key, { at: Date.now(), play: r, url: r.url, warmed: !metaOnly });
       trimPrefetch();
       if (prefetchKey === key) prefetchKey = '';
-      // 再按实际会播的档位预拉首段或预解密进本地 Blob 缓存。
-      warmPrefetchUrl(prefetchOptionFor(r), r.type, key, forPip);
+      if (!metaOnly) warmPrefetchUrl(prefetchOptionFor(r), r.type, key, forPip);
     }).catch(function () { if (prefetchKey === key) prefetchKey = ''; });
   }
   function prefetchNext(opts) {
@@ -4211,6 +4224,7 @@
   var epSheetRangeIdx = 0;
   var EP_PAGE_SIZE = 30;
   var reelAnimating = false;
+  var reelSwitching = false;
   var reelAnimTimer = null;
   var reelAnimCleanup = null;
 
@@ -4231,10 +4245,19 @@
     }
   }
 
+  function clearReelMovingState() {
+    reelSwitching = false;
+    var v = $('video');
+    if (v && v.dataset) delete v.dataset.switching;
+    var stage = $('reelStage');
+    if (stage) stage.classList.remove('reel-moving');
+  }
+
   function resetReelTrack(restoreVideo) {
     if (reelAnimTimer) { clearTimeout(reelAnimTimer); reelAnimTimer = null; }
     if (reelAnimCleanup) { reelAnimCleanup(); reelAnimCleanup = null; }
     reelAnimating = false;
+    clearReelMovingState();
     var track = $('reelTrack');
     if (track) {
       track.classList.add('dragging');
@@ -4250,7 +4273,9 @@
     var u = posterUrl(url || '');
     if (img.dataset.rawSrc === u) return;
     img.dataset.rawSrc = u;
+    img.decoding = 'async';
     img.src = u;
+    if (typeof img.decode === 'function') img.decode().catch(function () {});
   }
 
   function fillReelGhostSlide(prefix, d, eps, targetIdx, dirLabel) {
@@ -4304,20 +4329,27 @@
     }
 
     if (reelAnimating) resetReelTrack(false);
-    reelAnimating = true;
-
-    // 切集瞬间先静音/暂停旧集（保留最后一帧继续滑出视口，绝不黑屏），同时并行预取目标集地址！
-    try { if (v && !v.paused) v.pause(); } catch (e) {}
-    if ($('reelPlayIcon')) $('reelPlayIcon').classList.add('hidden');
-    if (typeof clearDanmaku === 'function') clearDanmaku();
-    prefetchEpisode(state.line, targetIdx);
-
+    // 先读取几何尺寸，避免后续 DOM 写入后触发强制同步重排（Layout Thrashing）
     var stageH = stage.clientHeight || window.innerHeight || 720;
     var targetY = dir === 'up' ? -stageH : stageH;
     var targetEp = eps[targetIdx];
     var targetLabel = (targetEp && targetEp.name) ? targetEp.name : ('第 ' + (targetIdx + 1) + ' 集');
 
-    // 若由滚轮/键盘/按钮触发（尚未拖动），强制一次 reflow 让 CSS transition 生效
+    reelAnimating = true;
+    reelSwitching = true;
+    stage.classList.add('reel-moving');
+    if (v && v.dataset) v.dataset.switching = '1';
+
+    // 确保目标方向滑槽可见、反方向滑槽隐藏，将合成层开销减半
+    var inSlide = $(dir === 'up' ? 'reelSlideNext' : 'reelSlidePrev');
+    var outSlide = $(dir === 'up' ? 'reelSlidePrev' : 'reelSlideNext');
+    if (inSlide) inSlide.classList.remove('hidden');
+    if (outSlide) outSlide.classList.add('hidden');
+
+    // 切集瞬间暂停旧集（reelSwitching 跳过同步写 localStorage 与 WebGL 重绘，零掉帧滑出）
+    try { if (v && !v.paused) v.pause(); } catch (e) {}
+    if ($('reelPlayIcon')) $('reelPlayIcon').classList.add('hidden');
+
     if (!opts.fromDrag) {
       track.classList.remove('dragging');
       void track.offsetHeight;
@@ -4332,15 +4364,18 @@
       if (reelAnimTimer) { clearTimeout(reelAnimTimer); reelAnimTimer = null; }
       if (reelAnimCleanup) { reelAnimCleanup(); reelAnimCleanup = null; }
       reelAnimating = false;
+      clearReelMovingState();
 
-      // 在把轨道从 ±100% 复位到 0% 之前，用同款封面底图遮住旧视频帧，彻底杜绝换槽闪黑/回闪旧集
+      // 轨道从 ±100% 瞬时归零前先盖上封面底图，并直接交给 playEpisode 统一刷新浮层（消除双倍 syncReelOverlay）
       state.epIdx = targetIdx;
-      syncReelOverlay();
       coverReelVideo(targetLabel + ' · 加载中…');
       track.classList.add('dragging');
       track.style.transform = 'translate3d(0, 0, 0)';
-      void track.offsetHeight;
-      track.classList.remove('dragging');
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          if (!reelAnimating && track) track.classList.remove('dragging');
+        });
+      });
 
       playEpisode(state.line, targetIdx, 0, !!opts.auto);
     }
@@ -4351,8 +4386,14 @@
     }
     track.addEventListener('transitionend', onEnd);
     reelAnimCleanup = function () { track.removeEventListener('transitionend', onEnd); };
-    reelAnimTimer = setTimeout(finishSwap, 340);
+    reelAnimTimer = setTimeout(finishSwap, 300);
     track.style.transform = 'translate3d(0, ' + targetY.toFixed(1) + 'px, 0)';
+
+    // 把弹幕 DOM 清理与预取放到下一帧启动，绝不阻塞松手第一帧的 GPU 滑出动画
+    requestAnimationFrame(function () {
+      if (typeof clearDanmaku === 'function') clearDanmaku();
+      prefetchEpisode(state.line, targetIdx);
+    });
   }
 
   function syncReelMuteBtn() {
@@ -4635,8 +4676,12 @@
     var tSwiping = false, tSeekingH = false, tBoosted = false, tIgnore = false, tWasFsIdle = false, tEdgeZone = false;
     var tPinching = false, tPinchStart = 0, tPinchDone = false;
     var tScrubBase = 0, tScrubTarget = 0, tScrubDur = 0;
-    var tWarmedDir = 0;
+    var tWarmedDir = 0, tSwipeRaf = 0, tPendingOffset = 0, tActiveDir = 0;
     var longPressTimer = null, singleTapTimer = null, lastTapAt = 0;
+    function flushSwipeTransform() {
+      if (tSwipeRaf) { cancelAnimationFrame(tSwipeRaf); tSwipeRaf = 0; }
+      track.style.transform = 'translate3d(0, ' + tPendingOffset.toFixed(1) + 'px, 0)';
+    }
 
     function clearLongPress() {
       if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
@@ -4668,6 +4713,9 @@
         }
         if (tSwiping) {
           tSwiping = false;
+          tActiveDir = 0;
+          if (tSwipeRaf) { cancelAnimationFrame(tSwipeRaf); tSwipeRaf = 0; }
+          stage.classList.remove('reel-moving');
           track.classList.remove('dragging');
           track.style.transform = 'translate3d(0, 0, 0)';
         }
@@ -4769,7 +4817,8 @@
 
       if (!tSwiping && Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx) * 1.1) {
         tSwiping = true;
-        syncReelSlides();
+        tActiveDir = 0;
+        stage.classList.add('reel-moving');
         track.classList.add('dragging');
       }
       if (!tSwiping) return;
@@ -4777,6 +4826,13 @@
 
       var b = epBounds();
       var stageH = stage.clientHeight || window.innerHeight || 720;
+      var wantDir = dy < 0 ? 1 : (dy > 0 ? -1 : 0);
+      if (wantDir && wantDir !== tActiveDir) {
+        tActiveDir = wantDir;
+        var prevS = $('reelSlidePrev'), nextS = $('reelSlideNext');
+        if (prevS) prevS.classList.toggle('hidden', !(wantDir < 0 && b.hasPrev));
+        if (nextS) nextS.classList.toggle('hidden', !(wantDir > 0 && b.hasNext));
+      }
       var offset = 0;
       if (dy < 0) {
         if (b.hasNext) {
@@ -4809,7 +4865,13 @@
           }
         }
       }
-      track.style.transform = 'translate3d(0, ' + offset.toFixed(1) + 'px, 0)';
+      tPendingOffset = offset;
+      if (!tSwipeRaf) {
+        tSwipeRaf = requestAnimationFrame(function () {
+          tSwipeRaf = 0;
+          if (tSwiping) track.style.transform = 'translate3d(0, ' + tPendingOffset.toFixed(1) + 'px, 0)';
+        });
+      }
     }, { passive: false });
 
     function onTouchFinish(cancelled, e) {
@@ -4841,6 +4903,8 @@
 
       if (tSwiping) {
         tSwiping = false;
+        tActiveDir = 0;
+        flushSwipeTransform();
         var b = epBounds();
         var stageH = stage.clientHeight || window.innerHeight || 720;
         var distThreshold = Math.min(180, stageH * 0.20);
@@ -4857,9 +4921,15 @@
         } else if (goPrev) {
           commitReelSlide('down', b.idx - 1, { fromDrag: true, auto: false });
         } else {
-          // 未过阈值或划回原位：顺滑回弹到 0
+          // 未过阈值或划回原位：顺滑回弹到 0，落地后恢复毛玻璃采样
           track.classList.remove('dragging');
           track.style.transform = 'translate3d(0, 0, 0)';
+          setTimeout(function () {
+            if (!reelAnimating && !tSwiping) {
+              stage.classList.remove('reel-moving');
+              syncReelSlides();
+            }
+          }, 270);
         }
         return;
       }

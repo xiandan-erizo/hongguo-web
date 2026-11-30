@@ -568,7 +568,7 @@ body.player-open{overflow:hidden;overscroll-behavior:none}
   touch-action:none;
   will-change:transform;
   transform:translate3d(0,0,0);
-  transition:transform .30s cubic-bezier(.22,1,.36,1);
+  transition:transform .26s cubic-bezier(.22,1,.36,1);
 }
 .reel-track.dragging{transition:none !important}
 .reel-slide{
@@ -4592,3 +4592,47 @@ body.player-open .toast{
 .dacts .btn.on .ico-on{display:inline-block}
 .crem.cheat{display:flex;align-items:center;gap:3.5px}
 .crem.cheat .heat-ico{display:inline-flex;align-items:center;color:var(--accent);opacity:.9}
+
+/* =========================================================================
+   竖滑切集 60/120fps 性能优化：合成层严格隔离 + 滑动期间动态卸载多重实时毛玻璃采样
+   ========================================================================= */
+.reel-slide{
+  contain:layout paint style;
+  backface-visibility:hidden;
+  -webkit-backface-visibility:hidden;
+}
+/* 虚拟预备滑槽（Prev/Next）常驻静态半透深色玻璃，省去 12 层离屏实时 backdrop-filter */
+.reel-slide-prev .rail-btn .rail-ico,
+.reel-slide-next .rail-btn .rail-ico,
+.reel-slide-prev .reel-ep-bar.reel-ep-strip,
+.reel-slide-next .reel-ep-bar.reel-ep-strip,
+.reel-slide-prev .reel-slide-badge,
+.reel-slide-next .reel-slide-badge{
+  backdrop-filter:none !important;
+  -webkit-backdrop-filter:none !important;
+  background:rgba(24,24,30,.72) !important;
+}
+/* 跟手拖动与轨道过渡期间临时冻结实时模糊重采样，静止落地瞬间恢复完整液态玻璃折射 */
+.reel-stage.reel-moving .rail-btn .rail-ico,
+.reel-stage.reel-moving .reel-ep-bar.reel-ep-strip,
+.reel-stage.reel-moving .reel-icon-btn,
+.reel-stage.reel-moving .reel-pill-btn,
+.reel-stage.reel-moving .reel-slide-badge,
+.reel-stage.reel-moving .swipe-hint,
+.reel-stage.reel-moving .reel-play-icon,
+.reel-stage.reel-moving .reel-speed-pill{
+  backdrop-filter:none !important;
+  -webkit-backdrop-filter:none !important;
+  background:rgba(24,24,30,.72) !important;
+}
+/* 移动端竖屏封面已 100% 铺满视口，关闭底层 3 张 120% 巨幅 blur(28px) 滤镜层避免 GPU 过载 */
+@media (max-width:680px){
+  .reel-slide .reel-bg-blur,
+  .reel-backdrop .reel-bg-blur{
+    display:none !important;
+  }
+  .reel-slide .reel-bg-poster,
+  .reel-backdrop .reel-bg-poster{
+    opacity:.92;
+  }
+}
