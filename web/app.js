@@ -87,6 +87,10 @@
       items[i].classList.toggle('on', on);
       items[i].setAttribute('aria-checked', on ? 'true' : 'false');
     }
+    var segIdx = mode === 'light' ? 0 : (mode === 'dark' ? 1 : 2);
+    if (themeSegApi && typeof themeSegApi.setIndex === 'function') {
+      themeSegApi.setIndex(segIdx, !persist);
+    }
     if (persist) { try { localStorage.setItem(THEME_KEY, mode); } catch (e) {} }
   }
   function setTheme(mode) {
@@ -98,6 +102,8 @@
     applyTheme(themeMode(), false);
     var items = document.querySelectorAll('.themechoice');
     for (var i = 0; i < items.length; i++) {
+      // #meThemeSeg 由 GlassSegmented 统一接管点击与拖动，避免重复触发
+      if (items[i].closest && items[i].closest('#meThemeSeg') && themeSegApi) continue;
       items[i].addEventListener('click', function (e) {
         e.preventDefault();
         setTheme(this.getAttribute('data-theme-mode'));
@@ -438,15 +444,12 @@
       var nextLbl = (uname && uname.length <= 6 && uname.indexOf('用户') !== 0) ? uname : '我的';
       if (tabMeLabel.textContent !== nextLbl) {
         tabMeLabel.textContent = nextLbl;
-        if (window.LiquidGlass) window.LiquidGlass.markDirty();
+        if (tabLensApi && typeof tabLensApi.refresh === 'function') tabLensApi.refresh();
       }
     }
-    var meName = $('meName'), meDesc = $('meDesc');
+    var meName = $('meName');
     var hg = logged && state.user.hongguo ? state.user.hongguo : null;
-    if (meName) meName.textContent = logged ? state.user.username : '未登录（访客模式）';
-    if (meDesc) meDesc.textContent = logged
-      ? (hg ? ('已绑定红果账号 · 收藏与观看进度多端云同步') : '已开启多设备云端同步，可扫码绑定红果官方账号同步书架与历史')
-      : '支持红果 App 扫码登录（多用户独立隔离）或密码注册，观看记录云端同步';
+    if (meName) meName.textContent = logged ? state.user.username : '未登录';
     if ($('meBtnRename')) $('meBtnRename').classList.toggle('hidden', !logged);
     if (!logged && $('meRenameRow')) $('meRenameRow').classList.add('hidden');
     if ($('meAuthCard')) $('meAuthCard').classList.toggle('hidden', logged);
@@ -456,14 +459,13 @@
     if ($('meBtnReg')) $('meBtnReg').classList.toggle('hidden', logged);
     if ($('meBtnBindHg')) $('meBtnBindHg').classList.toggle('hidden', !logged || !!hg);
     if ($('meHgRow')) $('meHgRow').classList.toggle('hidden', !hg);
-    if ($('meHgBadge') && hg) $('meHgBadge').textContent = '✅ 已绑定红果官方账号：' + hg.nickname;
+    if ($('meHgBadge') && hg) $('meHgBadge').textContent = hg.nickname;
     if ($('meBtnLogout')) $('meBtnLogout').classList.toggle('hidden', !logged);
     if ($('meBtnToken')) $('meBtnToken').classList.toggle('hidden', !state.tokenRequired);
-    if ($('btnQrLogin')) $('btnQrLogin').textContent = hg ? ('📱 红果：' + hg.nickname.slice(0, 8)) : (logged ? '📱 绑定红果扫码' : '📱 红果扫码登录');
+    if ($('btnQrLogin')) $('btnQrLogin').textContent = hg ? ('红果：' + hg.nickname.slice(0, 8)) : (logged ? '绑定红果扫码' : '红果扫码登录');
     if ($('meStatHistVal')) $('meStatHistVal').textContent = String(histLoad().length);
     if ($('meStatFavVal')) $('meStatFavVal').textContent = String((state.favs || []).length);
     if ($('meStatFollowVal')) $('meStatFollowVal').textContent = String((state.follows || []).length);
-    if ($('meAppVer') && state.serverVersion) $('meAppVer').textContent = '红果短剧网页版 v' + state.serverVersion + ' · 纯客户端直连';
   }
   function refreshMe() {
     // 即使 Safari 7 天清掉了 localStorage，只要服务端 90 天 HttpOnly Cookie 仍在，就能自动恢复登录态
@@ -643,8 +645,8 @@
     $('gateMsg').textContent = msg || '';
     $('btnGateClear').classList.toggle('hidden', !saved);
     $('gateHint').textContent = saved
-      ? '本机已保存的访问口令可能不正确或需要更换，请重新填写。'
-      : '这个站点设置了访问口令（部署时的 TOKEN 环境变量）。填一次会同时写入 90 天长期 Cookie，Safari 长期不打开也不会掉。';
+      ? '访问口令无效，请重新输入'
+      : '请输入访问口令';
     $('gateInput').value = '';
     try { $('gateInput').focus(); } catch (e) {}
   }
@@ -992,15 +994,19 @@
     if (!items.length) {
       var em = document.createElement('div'); em.className = 'watch-empty';
       em.textContent = kind === 'hgfav'
-        ? '红果官方书架暂无收藏剧集。'
-        : (kind === 'fav' ? '还没有收藏。看剧时点右侧 ♡ 或双击画面即可收藏。' : '还没有追更。打开剧集点「🔔 追更」，有新集时会提醒你。');
+        ? '暂无官方收藏'
+        : (kind === 'fav' ? '暂无收藏' : '暂无追更');
       box.appendChild(em); return;
     }
     // 收藏 / 红果官方书架：红果同款 3 列简洁海报墙（点封面直接打开，右上角极简 ✕ 取消收藏）
     if (kind === 'fav' || kind === 'hgfav') {
       var grid = document.createElement('div'); grid.className = 'shelf-grid';
-      items.forEach(function (it) {
+      items.forEach(function (it, idx) {
         var card = document.createElement('div'); card.className = 'shelf-card';
+        if (idx < 12) {
+          card.classList.add('card-anim');
+          card.style.setProperty('--card-i', String(idx));
+        }
         var wrap = document.createElement('div'); wrap.className = 'shelf-poster-wrap';
         var img = document.createElement('img');
         img.className = 'shelf-poster';
@@ -1021,7 +1027,7 @@
         if (kind === 'fav') {
           var delBtn = document.createElement('button');
           delBtn.type = 'button'; delBtn.className = 'shelf-del'; delBtn.title = '取消收藏'; delBtn.setAttribute('aria-label', '取消收藏');
-          delBtn.textContent = '✕';
+          delBtn.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>';
           delBtn.addEventListener('click', function (ev) {
             ev.stopPropagation();
             removeFav(it).then(function () {
@@ -1040,8 +1046,12 @@
       return;
     }
     // 追更列表：精简紧凑行（点击整行直接打开，右侧只留小巧 ✕ 取消追更）
-    items.forEach(function (it) {
+    items.forEach(function (it, idx) {
       var row = document.createElement('div'); row.className = 'histrow';
+      if (idx < 10) {
+        row.classList.add('watch-row-anim');
+        row.style.setProperty('--row-i', String(idx));
+      }
       row.appendChild(makeCover(it.cover));
       var info = document.createElement('div'); info.className = 'histinfo';
       var t = document.createElement('div'); t.className = 'histtitle'; t.textContent = it.title || it.id;
@@ -1051,7 +1061,7 @@
       var acts = document.createElement('div'); acts.className = 'histacts';
       var del = document.createElement('button');
       del.type = 'button'; del.className = 'icon-del-btn'; del.title = '取消追更'; del.setAttribute('aria-label', '取消追更');
-      del.textContent = '✕';
+      del.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>';
       del.addEventListener('click', function (ev) {
         ev.stopPropagation();
         removeFollow(it).then(function () {
@@ -1410,8 +1420,19 @@
       if (view === 'home') {
         renderUpNextShelf();
         syncTvHeroPlayLabel();
+      } else if (view === 'watch') {
+        requestAnimationFrame(function () {
+          if (watchTabsApi) watchTabsApi.refresh();
+          if (watchSrcApi) watchSrcApi.refresh();
+        });
+      } else if (view === 'me') {
+        requestAnimationFrame(function () {
+          if (themeSegApi) themeSegApi.refresh();
+        });
       }
     }
+    scheduleBarToneSync(true);
+    setTimeout(function () { scheduleBarToneSync(true); }, 140);
   }
 
   function loadSources() {
@@ -1631,12 +1652,24 @@
     $('btnRecommend').classList.toggle('active', id === 'recommend');
     $('btnForYou').classList.toggle('active', id === 'foryou');
     var homeTabOn = id === 'home' || id === 'filter' || (!id && state.view === 'home');
-    if ($('tabHome')) $('tabHome').classList.toggle('active', homeTabOn);
-    if ($('tabRec')) $('tabRec').classList.toggle('active', id === 'recommend');
-    if ($('tabForYou')) $('tabForYou').classList.toggle('active', id === 'foryou');
-    if ($('tabWatch')) $('tabWatch').classList.toggle('active', id === 'watch');
-    if ($('tabMe')) $('tabMe').classList.toggle('active', id === 'me');
-    syncTabDroplet(true);
+    var tabs = [
+      { el: $('tabHome'), on: homeTabOn },
+      { el: $('tabRec'), on: id === 'recommend' },
+      { el: $('tabForYou'), on: id === 'foryou' },
+      { el: $('tabWatch'), on: id === 'watch' },
+      { el: $('tabMe'), on: id === 'me' }
+    ];
+    var activeIdx = 0;
+    for (var ti = 0; ti < tabs.length; ti++) {
+      if (tabs[ti].on) activeIdx = ti;
+      if (tabs[ti].el) {
+        tabs[ti].el.classList.toggle('active', tabs[ti].on);
+        tabs[ti].el.setAttribute('aria-selected', tabs[ti].on ? 'true' : 'false');
+      }
+    }
+    if (tabLensApi && typeof tabLensApi.setIndex === 'function') {
+      tabLensApi.setIndex(activeIdx, false);
+    }
   }
 
   function setAutoMore(show) {
@@ -2483,7 +2516,7 @@
     // 进入沉浸清屏时立刻隐去四周浮层，无需傻等 3 秒
     if (fsIdleTimer) { clearTimeout(fsIdleTimer); fsIdleTimer = null; }
     if (box) box.classList.add('fs-idle');
-    toast('已进入沉浸全屏：可继续上下滑切集，轻触画面唤出控制栏');
+    toast('清屏全屏 · 轻触屏幕唤出控制');
   }
   function exitWebFullscreen() {
     if (!state.webFs) return;
@@ -2491,6 +2524,52 @@
     var box = fsBox();
     if (box) box.classList.remove('web-fs');
     syncFullBtn();
+  }
+  function canIosNativeFullscreen() {
+    var ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+    var isIos = /iP(hone|ad|od)/.test(ua) || (typeof navigator !== 'undefined' && navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    var v = $('video');
+    return !!(isIos && v && typeof v.webkitEnterFullscreen === 'function');
+  }
+  function enterIosNativeFullscreen() {
+    var v = $('video');
+    if (!v || typeof v.webkitEnterFullscreen !== 'function') {
+      toggleFullscreen();
+      return;
+    }
+    if (state.webFs) exitWebFullscreen();
+    try {
+      if (v.readyState < 1) {
+        toast('视频加载完成后可开启原生全屏');
+        return;
+      }
+      v.webkitEnterFullscreen();
+    } catch (e) {
+      toast('请先开始播放再开启原生全屏');
+    }
+  }
+  function loadVideoFill() {
+    try { state.videoFill = localStorage.getItem('hg_video_fill') === '1'; } catch (e) { state.videoFill = false; }
+    applyVideoFill();
+  }
+  function applyVideoFill() {
+    var on = !!state.videoFill;
+    var stage = $('reelStage');
+    if (stage) stage.classList.toggle('video-fill', on);
+    var btn = $('btnReelFill');
+    if (btn) {
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      var txt = btn.querySelector('.ps-tile-txt');
+      if (txt) txt.textContent = on ? '已铺满' : '画面铺满';
+    }
+  }
+  function setVideoFill(on, showToast) {
+    state.videoFill = !!on;
+    try { localStorage.setItem('hg_video_fill', state.videoFill ? '1' : '0'); } catch (e) {}
+    applyVideoFill();
+    if (window.LiquidGlass && window.LiquidGlass.haptic) window.LiquidGlass.haptic();
+    if (showToast) toast(state.videoFill ? '已铺满全屏' : '已恢复原比例');
   }
   function toggleFullscreen() {
     var box = document.querySelector('.player-inner') || $('player');
@@ -2528,11 +2607,25 @@
     var box = fsBox(); if (box) box.classList.remove('fs-idle');
   }
   function syncFullBtn() {
-    var b = $('btnFull'); if (!b) return;
-    var lbl = b.querySelector('.ps-tile-txt') || b;
-    lbl.textContent = isFullscreen() ? '退出清屏' : '清屏全屏';
-    b.classList.toggle('on', isFullscreen());
-    if (isFullscreen()) showPlayerUi(); else resetPlayerUi();
+    var fs = isFullscreen();
+    var b = $('btnFull');
+    if (b) {
+      var lbl = b.querySelector('.ps-tile-txt') || b;
+      lbl.textContent = fs ? '退出清屏' : '清屏全屏';
+      b.classList.toggle('on', fs);
+    }
+    var tb = $('btnTopFull');
+    if (tb) {
+      tb.classList.toggle('on', fs);
+      tb.setAttribute('aria-label', fs ? '退出清屏' : '清屏全屏');
+      tb.title = fs ? '退出清屏（Esc / F）' : '清屏全屏（快捷键 F）';
+    }
+    var iosBtn = $('btnIosNativeFs');
+    if (iosBtn) {
+      iosBtn.classList.toggle('hidden', !canIosNativeFullscreen());
+      iosBtn.classList.toggle('on', !!state.iosFs);
+    }
+    if (fs) showPlayerUi(); else resetPlayerUi();
   }
 
   // ---- 画中画小窗（PiP）+ 小窗后台自动连播 + 灵动岛/锁屏媒体控制 ----
@@ -4233,9 +4326,7 @@
     var v = $('video'), btn = $('btnReelMute');
     if (!v || !btn) return;
     var muted = v.muted || v.volume === 0;
-    var ico = btn.querySelector('.rail-ico');
     var txt = btn.querySelector('.rail-txt');
-    if (ico) ico.textContent = muted ? '🔇' : '🔊';
     if (txt) txt.textContent = muted ? '已静音' : '声音';
     btn.classList.toggle('on', muted);
   }
@@ -4261,8 +4352,7 @@
     if (favBtn && d) {
       var favOn = !!state.user && isFav(state.viewSource, d.id);
       favBtn.classList.toggle('on', favOn);
-      var fIco = favBtn.querySelector('.rail-ico'), fTxt = favBtn.querySelector('.rail-txt');
-      if (fIco) fIco.textContent = favOn ? '♥' : '♡';
+      var fTxt = favBtn.querySelector('.rail-txt');
       if (fTxt) fTxt.textContent = favOn ? '已收藏' : '收藏';
     }
     var foBtn = $('btnReelFollow');
@@ -4340,10 +4430,10 @@
     }
     var tipEl = $('enhTip');
     if (tipEl) {
-      if (cfg.mode === 'cas') tipEl.textContent = 'AMD CAS 对比度自适应锐化：提升清晰度同时抑制白边与噪点，真人剧首选';
-      else if (cfg.mode === 'clear') tipEl.textContent = '超清增强：CAS 自适应锐化 + 通透微对比与肤色保护色彩，改善压缩雾感';
-      else if (cfg.mode === 'anime') tipEl.textContent = '漫剧超分：边缘线条增强 + 平坦区轻量去块，适合漫剧与 AI 短剧';
-      else tipEl.textContent = 'WebGL GPU 实时渲染：智能锐化适合真人剧，漫剧超分适合动漫与 AI 剧';
+      if (cfg.mode === 'cas') tipEl.textContent = '智能锐化 · 真人剧推荐';
+      else if (cfg.mode === 'clear') tipEl.textContent = '超清通透增强';
+      else if (cfg.mode === 'anime') tipEl.textContent = '漫剧与动漫超分';
+      else tipEl.textContent = '';
     }
     if ($('enhStatus') && statusMsg) {
       $('enhStatus').textContent = statusMsg;
@@ -4394,6 +4484,7 @@
     syncEnhanceUi();
     applyRate();
     applyAutoNext();
+    applyVideoFill();
     syncReelMuteBtn();
     syncFullBtn();
     var wasHidden = $('playerMoreSheet') && $('playerMoreSheet').classList.contains('hidden');
@@ -4505,10 +4596,11 @@
       return !!target.closest('button, a, input, select, .reel-top, .reel-rail, .reel-seek-wrap, .reel-ep-bar, .ep-sheet, .more-sheet, .sheet-mask, .qmenu, .player-error, .player-loading');
     }
 
-    // 1) 移动端触摸：1:1 竖向跟手滑切集 + 单指横向滑动快进/快退 + 单击暂停 + 双击收藏 + 长按 2× 倍速
+    // 1) 移动端触摸：1:1 竖向跟手滑切集 + 单指横向滑动快进/快退 + 双指捏合铺满/还原 + 单击暂停 + 双击收藏 + 长按 2× 倍速
     var tStartX = 0, tStartY = 0, tStartAt = 0;
     var tLastX = 0, tLastY = 0, tLastAt = 0, tPrevY = 0, tPrevAt = 0;
     var tSwiping = false, tSeekingH = false, tBoosted = false, tIgnore = false, tWasFsIdle = false, tEdgeZone = false;
+    var tPinching = false, tPinchStart = 0, tPinchDone = false;
     var tScrubBase = 0, tScrubTarget = 0, tScrubDur = 0;
     var tWarmedDir = 0;
     var longPressTimer = null, singleTapTimer = null, lastTapAt = 0;
@@ -4532,7 +4624,30 @@
     stage.addEventListener('touchstart', function (e) {
       tWasFsIdle = stage.classList.contains('fs-idle');
       if (isFullscreen() && !tWasFsIdle && isUiTarget(e.target)) showPlayerUi();
-      if (reelAnimating || !e.touches || e.touches.length !== 1 || (!tWasFsIdle && isUiTarget(e.target))) { tIgnore = true; return; }
+      // 双指捏合手势：张开铺满全屏 / 捏合恢复原比例
+      if (e.touches && e.touches.length === 2 && !isUiTarget(e.target)) {
+        clearLongPress();
+        stopSpeedBoost();
+        if (tSeekingH) {
+          tSeekingH = false;
+          reelSeeking = false;
+          if ($('reelScrubHud')) $('reelScrubHud').classList.add('hidden');
+        }
+        if (tSwiping) {
+          tSwiping = false;
+          track.classList.remove('dragging');
+          track.style.transform = 'translate3d(0, 0, 0)';
+        }
+        tIgnore = true;
+        tPinching = true;
+        tPinchDone = false;
+        tPinchStart = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        ) || 1;
+        return;
+      }
+      if (tPinching || reelAnimating || !e.touches || e.touches.length !== 1 || (!tWasFsIdle && isUiTarget(e.target))) { tIgnore = true; return; }
       tIgnore = false;
       tSwiping = false;
       tSeekingH = false;
@@ -4559,6 +4674,24 @@
     }, { passive: true });
 
     stage.addEventListener('touchmove', function (e) {
+      if (tPinching) {
+        if (e.touches && e.touches.length === 2) {
+          e.preventDefault();
+          var pDist = Math.hypot(
+            e.touches[0].clientX - e.touches[1].clientX,
+            e.touches[0].clientY - e.touches[1].clientY
+          );
+          var ratio = pDist / Math.max(20, tPinchStart);
+          if (!tPinchDone && ratio > 1.16 && !state.videoFill) {
+            tPinchDone = true;
+            setVideoFill(true, true);
+          } else if (!tPinchDone && ratio < 0.85 && state.videoFill) {
+            tPinchDone = true;
+            setVideoFill(false, true);
+          }
+        }
+        return;
+      }
       if (tIgnore || !e.touches || e.touches.length !== 1) return;
       var cx = e.touches[0].clientX, cy = e.touches[0].clientY;
       var dx = cx - tStartX, dy = cy - tStartY;
@@ -4646,8 +4779,15 @@
       track.style.transform = 'translate3d(0, ' + offset.toFixed(1) + 'px, 0)';
     }, { passive: false });
 
-    function onTouchFinish(cancelled) {
+    function onTouchFinish(cancelled, e) {
       clearLongPress();
+      if (tPinching) {
+        if (!e || !e.touches || e.touches.length === 0) {
+          tPinching = false;
+          tPinchDone = false;
+        }
+        return;
+      }
       if (tIgnore) return;
       if (tBoosted) { stopSpeedBoost(); return; }
       if (tSeekingH) {
@@ -4715,8 +4855,8 @@
         else v.pause();
       }, 260);
     }
-    stage.addEventListener('touchend', function () { onTouchFinish(false); }, { passive: true });
-    stage.addEventListener('touchcancel', function () { onTouchFinish(true); }, { passive: true });
+    stage.addEventListener('touchend', function (e) { onTouchFinish(false, e); }, { passive: true });
+    stage.addEventListener('touchcancel', function (e) { onTouchFinish(true, e); }, { passive: true });
 
     // 2) 桌面端单击视频区暂停/播放 + 鼠标滚轮/触控板上下翻集（累计 deltaY，Mac 触控板轻划也顺滑）
     track.addEventListener('click', function (e) {
@@ -4937,11 +5077,15 @@
     box.textContent = '';
     if (!arr.length) {
       var em = document.createElement('div'); em.className = 'watch-empty';
-      em.textContent = isOfficial ? '红果官方 App 暂无观看记录。' : '还没有观看记录。播放任意一集后，这里会记住看到哪里。';
+      em.textContent = isOfficial ? '暂无官方观看记录' : '暂无观看记录';
       box.appendChild(em); return;
     }
-    arr.forEach(function (e) {
+    arr.forEach(function (e, idx) {
       var row = document.createElement('div'); row.className = 'histrow';
+      if (idx < 10) {
+        row.classList.add('watch-row-anim');
+        row.style.setProperty('--row-i', String(idx));
+      }
       row.appendChild(makeCover(e.cover));
 
       var info = document.createElement('div'); info.className = 'histinfo';
@@ -4960,12 +5104,14 @@
       var acts = document.createElement('div'); acts.className = 'histacts';
       var finished = e.dur > 0 && (e.pos || 0) >= e.dur - 2;
       var playTag = document.createElement('span'); playTag.className = 'hist-play-tag';
-      playTag.textContent = finished ? '重播' : '续播';
+      playTag.innerHTML = finished
+        ? '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg><span>重播</span>'
+        : '<svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor" aria-hidden="true"><path d="M7.5 5.2v13.6L19 12 7.5 5.2z"/></svg><span>续播</span>';
       acts.appendChild(playTag);
       if (!isOfficial) {
         var del = document.createElement('button');
         del.type = 'button'; del.className = 'icon-del-btn'; del.title = '删除记录'; del.setAttribute('aria-label', '删除记录');
-        del.textContent = '✕';
+        del.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>';
         del.addEventListener('click', function (ev) {
           ev.stopPropagation();
           removeHistoryEverywhere(e.source, e.id).then(function () {
@@ -5006,6 +5152,9 @@
     if ($('wSourceSwitch')) $('wSourceSwitch').classList.toggle('hidden', tab === 'follow');
     if ($('wSrcLocal')) $('wSrcLocal').classList.toggle('active', src === 'local');
     if ($('wSrcHg')) $('wSrcHg').classList.toggle('active', src === 'hg');
+    var wTabIdx = tab === 'fav' ? 1 : (tab === 'follow' ? 2 : 0);
+    if (watchTabsApi && typeof watchTabsApi.setIndex === 'function') watchTabsApi.setIndex(wTabIdx, false);
+    if (watchSrcApi && typeof watchSrcApi.setIndex === 'function') watchSrcApi.setIndex(src === 'hg' ? 1 : 0, false);
 
     var btnSync = $('wBtnSync');
     var btnAct = $('wBtnAction');
@@ -5030,13 +5179,13 @@
       if (!state.user || !state.user.hongguo) {
         body.textContent = '';
         var emH = document.createElement('div'); emH.className = 'watch-empty';
-        emH.textContent = '尚未绑定红果官方账号，扫码后可同步你在红果 App 里的观看进度。';
-        var bH = document.createElement('button'); bH.className = 'btn mini'; bH.textContent = '📱 立即红果扫码';
+        emH.textContent = '未绑定红果账号';
+        var bH = document.createElement('button'); bH.className = 'btn mini'; bH.textContent = '红果扫码绑定';
         bH.addEventListener('click', function () { openAuth('qr'); });
         emH.appendChild(bH); body.appendChild(emH); return;
       }
       body.textContent = '';
-      var ldH = document.createElement('div'); ldH.className = 'watch-empty'; ldH.textContent = '正在同步红果 App 观看历史…';
+      var ldH = document.createElement('div'); ldH.className = 'watch-empty'; ldH.textContent = '同步中…';
       body.appendChild(ldH);
       api('/api/me/hg/history', { sync: 1 }).then(function (r) {
         if (watchState.tab !== 'hist' || watchState.src !== 'hg') return;
@@ -5061,8 +5210,8 @@
       if (!state.user) {
         body.textContent = '';
         var emU = document.createElement('div'); emU.className = 'watch-empty';
-        emU.textContent = '登录后可查看收藏，支持红果扫码一键同步官方书架。';
-        var bU = document.createElement('button'); bU.className = 'btn mini'; bU.textContent = '📱 红果扫码登录';
+        emU.textContent = '登录后查看收藏';
+        var bU = document.createElement('button'); bU.className = 'btn mini'; bU.textContent = '红果扫码登录';
         bU.addEventListener('click', function () { openAuth('qr'); });
         emU.appendChild(bU); body.appendChild(emU); return;
       }
@@ -5075,13 +5224,13 @@
       if (!state.user.hongguo) {
         body.textContent = '';
         var emF = document.createElement('div'); emF.className = 'watch-empty';
-        emF.textContent = '尚未绑定红果官方账号，扫码后可同步你在红果 App 收藏的剧集。';
-        var bF = document.createElement('button'); bF.className = 'btn mini'; bF.textContent = '📱 立即扫码绑定';
+        emF.textContent = '未绑定红果账号';
+        var bF = document.createElement('button'); bF.className = 'btn mini'; bF.textContent = '红果扫码绑定';
         bF.addEventListener('click', function () { openAuth('qr'); });
         emF.appendChild(bF); body.appendChild(emF); return;
       }
       body.textContent = '';
-      var ldF = document.createElement('div'); ldF.className = 'watch-empty'; ldF.textContent = '正在同步红果官方书架…';
+      var ldF = document.createElement('div'); ldF.className = 'watch-empty'; ldF.textContent = '同步中…';
       body.appendChild(ldF);
       api('/api/me/hg/favorites', { sync: 1 }).then(function (r) {
         if (watchState.tab !== 'fav' || watchState.src !== 'hg') return;
@@ -5106,8 +5255,8 @@
       if (!state.user) {
         body.textContent = '';
         var emW = document.createElement('div'); emW.className = 'watch-empty';
-        emW.textContent = '登录后可开启追更提醒，有新集自动通知。';
-        var bW = document.createElement('button'); bW.className = 'btn mini'; bW.textContent = '登录 / 扫码';
+        emW.textContent = '登录后查看追更';
+        var bW = document.createElement('button'); bW.className = 'btn mini'; bW.textContent = '登录';
         bW.addEventListener('click', function () { openAuth('qr'); });
         emW.appendChild(bW); body.appendChild(emW); return;
       }
@@ -5894,16 +6043,22 @@
       if (okBtn) { okBtn.disabled = false; okBtn.textContent = '保存'; }
     });
   }
-  if ($('tabHome')) $('tabHome').addEventListener('click', function () { setView('home'); loadHome(); });
-  if ($('tabRec')) $('tabRec').addEventListener('click', function () { setView('home'); loadRecommend(); });
-  if ($('tabForYou')) $('tabForYou').addEventListener('click', function () { setView('home'); loadForYou(); });
-  if ($('tabWatch')) $('tabWatch').addEventListener('click', function () { openWatchView('hist', 'local'); });
-  if ($('tabMe')) $('tabMe').addEventListener('click', openMeView);
-  if ($('wTabHist')) $('wTabHist').addEventListener('click', function () { watchState.tab = 'hist'; renderWatchView(); });
-  if ($('wTabFav')) $('wTabFav').addEventListener('click', function () { watchState.tab = 'fav'; renderWatchView(); });
-  if ($('wTabFollow')) $('wTabFollow').addEventListener('click', function () { watchState.tab = 'follow'; renderWatchView(); });
-  if ($('wSrcLocal')) $('wSrcLocal').addEventListener('click', function () { watchState.src = 'local'; renderWatchView(); });
-  if ($('wSrcHg')) $('wSrcHg').addEventListener('click', function () { watchState.src = 'hg'; renderWatchView(); });
+  function activateMobileTab(idx) {
+    if (idx === 0) { setView('home'); loadHome(); }
+    else if (idx === 1) { setView('home'); loadRecommend(); }
+    else if (idx === 2) { setView('home'); loadForYou(); }
+    else if (idx === 3) { openWatchView('hist', 'local'); }
+    else if (idx === 4) { openMeView(); }
+  }
+  function activateWatchTab(idx) {
+    var tabs = ['hist', 'fav', 'follow'];
+    var next = tabs[idx] || 'hist';
+    if (watchState.tab !== next) { watchState.tab = next; renderWatchView(); }
+  }
+  function activateWatchSrc(idx) {
+    var next = idx === 1 ? 'hg' : 'local';
+    if (watchState.src !== next) { watchState.src = next; renderWatchView(); }
+  }
   if ($('wBtnSync')) $('wBtnSync').addEventListener('click', function () { renderWatchView(); });
   if ($('wBtnAction')) $('wBtnAction').addEventListener('click', function () {
     if (watchState.tab === 'hist' && watchState.src === 'local') {
@@ -6053,6 +6208,9 @@
     if ((!w || !w.contains(e.target)) && (!m || !m.contains(e.target))) closeQualityMenu();
   });
   $('btnFull').addEventListener('click', function () { closeMoreSheet(); toggleFullscreen(); });
+  if ($('btnTopFull')) $('btnTopFull').addEventListener('click', toggleFullscreen);
+  if ($('btnReelFill')) $('btnReelFill').addEventListener('click', function () { setVideoFill(!state.videoFill, true); });
+  if ($('btnIosNativeFs')) $('btnIosNativeFs').addEventListener('click', function () { closeMoreSheet(); enterIosNativeFullscreen(); });
   $('btnHistory').addEventListener('click', openHistory);
   $('btnHistClose').addEventListener('click', closeHistory);
   $('btnHistClear').addEventListener('click', function () {
@@ -6463,10 +6621,19 @@
     if (dots) {
       var btns = dots.querySelectorAll('.tv-dot');
       for (var i = 0; i < btns.length; i++) {
-        btns[i].classList.toggle('active', i === tvHeroState.idx);
-        btns[i].setAttribute('aria-current', i === tvHeroState.idx ? 'true' : 'false');
+        var act = i === tvHeroState.idx;
+        btns[i].classList.remove('active');
+        if (act) {
+          void btns[i].offsetWidth;
+          btns[i].classList.add('active');
+        }
+        btns[i].setAttribute('aria-current', act ? 'true' : 'false');
       }
     }
+    // 触发 Apple TV 分层文字淡入 + 封面呼吸慢推 Ken Burns 动效
+    hero.classList.remove('tv-hero-anim');
+    void hero.offsetWidth;
+    hero.classList.add('tv-hero-anim');
     syncTvHeroFav();
     syncTvHeroPlayLabel();
   }
@@ -6520,6 +6687,10 @@
         e.stopPropagation();
         var it = tvHeroCurrent();
         if (!it) return;
+        var b = $('tvHeroFav');
+        b.classList.remove('fav-pop');
+        void b.offsetWidth;
+        b.classList.add('fav-pop');
         toggleFav({ source: tvHeroItemSrc(it), id: it.id, title: it.title || '', cover: it.cover || '', remarks: it.remarks || '' });
       });
     }
@@ -6545,13 +6716,14 @@
         startTvHeroTimer();
       });
     }
-    hero.addEventListener('mouseenter', function () { tvHeroState.paused = true; });
-    hero.addEventListener('mouseleave', function () { tvHeroState.paused = false; });
+    hero.addEventListener('mouseenter', function () { tvHeroState.paused = true; hero.classList.add('is-paused'); });
+    hero.addEventListener('mouseleave', function () { tvHeroState.paused = false; hero.classList.remove('is-paused'); });
 
     var hsx = 0, hsy = 0, hMoved = false;
     hero.addEventListener('touchstart', function (e) {
       if (!e.touches || e.touches.length !== 1) return;
       tvHeroState.paused = true;
+      hero.classList.add('is-paused');
       hsx = e.touches[0].clientX;
       hsy = e.touches[0].clientY;
       hMoved = false;
@@ -6564,12 +6736,17 @@
     }, { passive: true });
     hero.addEventListener('touchend', function (e) {
       tvHeroState.paused = false;
+      hero.classList.remove('is-paused');
       if (!hMoved || !e.changedTouches || !e.changedTouches.length) return;
       var dx = e.changedTouches[0].clientX - hsx;
       if (Math.abs(dx) >= 34) {
         showTvHeroSlide(dx < 0 ? (tvHeroState.idx + 1) : (tvHeroState.idx - 1), false);
         startTvHeroTimer();
       }
+    }, { passive: true });
+    hero.addEventListener('touchcancel', function () {
+      tvHeroState.paused = false;
+      hero.classList.remove('is-paused');
     }, { passive: true });
     hero.addEventListener('click', function (e) {
       if (e.target && e.target.closest && e.target.closest('button')) return;
@@ -6579,6 +6756,16 @@
     if ($('btnUpNextAll')) {
       $('btnUpNextAll').addEventListener('click', function () { openWatchView('hist', 'local'); });
     }
+    // 顶栏随滚动柔和显现分隔线与玻璃层次
+    var topbarEl = document.querySelector('.topbar');
+    var appScrollEl = $('appScroll');
+    var syncTopbarScroll = function () {
+      if (!topbarEl) return;
+      var y = (appScrollEl && appScrollEl.scrollTop) || window.scrollY || 0;
+      topbarEl.classList.toggle('scrolled', y > 10);
+    };
+    if (appScrollEl) appScrollEl.addEventListener('scroll', syncTopbarScroll, { passive: true });
+    window.addEventListener('scroll', syncTopbarScroll, { passive: true });
   }
 
   function renderUpNextShelf() {
@@ -6595,19 +6782,18 @@
       return;
     }
     row.textContent = '';
-    list.forEach(function (e) {
+    list.forEach(function (e, idx) {
       var card = document.createElement('div');
-      card.className = 'tv-upnext-card';
+      card.className = 'tv-upnext-card up-anim';
+      card.style.setProperty('--up-i', String(Math.min(idx, 6)));
       var cover = posterUrl(e.cover || '');
-      var bg = document.createElement('img');
-      bg.className = 'tv-up-bg'; bg.loading = 'lazy'; bg.referrerPolicy = 'no-referrer';
-      bg.alt = ''; bg.src = cover || PLACEHOLDER;
-      var thumb = document.createElement('img');
-      thumb.className = 'tv-up-thumb'; thumb.loading = 'lazy'; thumb.referrerPolicy = 'no-referrer';
-      thumb.alt = e.title || ''; thumb.src = cover || PLACEHOLDER;
-      thumb.onerror = function () { thumb.src = PLACEHOLDER; };
+      var img = document.createElement('img');
+      img.className = 'tv-up-cover'; img.loading = 'lazy'; img.referrerPolicy = 'no-referrer';
+      img.alt = e.title || ''; img.src = cover || PLACEHOLDER;
+      img.onerror = function () { img.src = PLACEHOLDER; };
       var scrim = document.createElement('div'); scrim.className = 'tv-up-scrim';
-      var playIco = document.createElement('div'); playIco.className = 'tv-up-play'; playIco.textContent = '▶';
+      var playIco = document.createElement('div'); playIco.className = 'tv-up-play';
+      playIco.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5z"/></svg>';
       var info = document.createElement('div'); info.className = 'tv-up-info';
       var title = document.createElement('div'); title.className = 'tv-up-title'; title.textContent = e.title || '未命名';
       var pct = (e.dur && e.dur > 0) ? Math.max(6, Math.min(100, Math.round(((e.pos || 0) / e.dur) * 100))) : 10;
@@ -6619,7 +6805,7 @@
       var fill = document.createElement('div'); fill.className = 'tv-up-fill';
       fill.style.width = pct + '%';
       prog.appendChild(fill);
-      card.appendChild(bg); card.appendChild(thumb); card.appendChild(scrim);
+      card.appendChild(img); card.appendChild(scrim);
       card.appendChild(playIco); card.appendChild(info); card.appendChild(prog);
       card.addEventListener('click', function () {
         state.pendingResume = e;
@@ -6637,15 +6823,15 @@
     if (!head || !titleEl) return;
     if (state.loginRequired && !state.user) { head.classList.add('hidden'); return; }
     var title = '精选剧场', sub = '';
-    if (state.mode === 'home') { title = '精选剧场'; sub = '热门短剧实时更新'; }
-    else if (state.mode === 'recommend') { title = '个性推荐'; sub = '结合你的红果偏好排序'; }
-    else if (state.mode === 'foryou') { title = '猜你喜欢'; sub = '基于近期观看记录'; }
+    if (state.mode === 'home') { title = '精选剧场'; }
+    else if (state.mode === 'recommend') { title = '个性推荐'; }
+    else if (state.mode === 'foryou') { title = '猜你喜欢'; }
     else if (state.mode === 'category') {
       var cname = '分类剧场';
       (state.classes || []).forEach(function (c) { if (c.id === state.tid) cname = c.name; });
-      title = cname; sub = '频道精选';
+      title = cname;
     } else if (state.mode === 'search') {
-      title = '搜索「' + (state.q || '') + '」'; sub = '';
+      title = '搜索「' + (state.q || '') + '」';
     } else {
       head.classList.add('hidden');
       return;
@@ -6656,321 +6842,168 @@
   }
 
   // =========================================================================
-  // iOS 26/27 液态玻璃水滴悬浮底栏物理引擎
-  // 静止态：极简低调选定胶囊 (#tabRestPill)；
-  // 交互态（按下/飞跃/拖动）：WebGL 120fps 真物理 Snell 折射 + 3 波长彩虹色散水滴 (#tabDropletGl)
+  // @zakisheriff/liquid-glass v4.0.3 全站悬浮底栏 + 液态分段控件 + 按钮表面张力特效
   // =========================================================================
-  var tabDrop = {
-    bar: null, items: null, restPill: null, el: null, btns: [],
-    curX: 0, targetX: 0, vx: 0,
-    curW: 64, targetW: 64,
-    pressed: false, scrubbing: false, scrubLift: 0,
-    liquidOn: false, liquidAlpha: 0, meltTimer: 0,
-    rafId: 0, lastTs: 0,
-    hotIdx: -1, ready: false,
-    suppressClickUntil: 0
-  };
-
-  function getActiveTabBtn() {
-    var btns = tabDrop.btns;
-    for (var i = 0; i < btns.length; i++) {
-      if (btns[i].classList.contains('active')) return btns[i];
-    }
-    return btns[0] || null;
+  var tabLensApi = null;
+  var watchTabsApi = null;
+  var watchSrcApi = null;
+  var themeSegApi = null;
+  function isTabLensBusy() {
+    return !!(tabLensApi && typeof tabLensApi.isBusy === 'function' && tabLensApi.isBusy());
   }
-
-  function btnSlotX(btn) {
-    return (btn ? btn.offsetLeft : 0) + (tabDrop.items ? tabDrop.items.offsetLeft : 0);
-  }
-
-  function placeRestPill(x, w) {
-    var rp = tabDrop.restPill;
-    if (!rp) return;
-    rp.style.width = w.toFixed(1) + 'px';
-    rp.style.transform = 'translate3d(' + x.toFixed(2) + 'px, 0, 0)';
-  }
-
-  function setLiquidVisible(on, delayMs) {
-    var d = tabDrop;
-    clearTimeout(d.meltTimer);
-    d.meltTimer = 0;
-    if (on) {
-      if (!d.liquidOn) {
-        d.liquidOn = true;
-        if (window.LiquidGlass) window.LiquidGlass.markDirty();
-        if (d.el) d.el.classList.add('liquid-on');
-        if (d.restPill) d.restPill.classList.add('liquid-hide');
-      }
-      startDropletLoop();
-      return;
-    }
-    var doHide = function () {
-      d.meltTimer = 0;
-      if (d.pressed || d.scrubbing) return;
-      d.liquidOn = false;
-      if (d.el) d.el.classList.remove('liquid-on');
-      if (d.restPill) d.restPill.classList.remove('liquid-hide');
-      startDropletLoop();
-    };
-    if (delayMs && delayMs > 0) d.meltTimer = setTimeout(doHide, delayMs);
-    else doHide();
-  }
-
-  function renderDropletFrame() {
-    var d = tabDrop;
-    if (!d.bar) return;
-    var bh = d.bar.offsetHeight || 62;
-    var speed = Math.abs(d.vx);
-    // 复刻原生 iOS 26/27 & liquidGL Menu Bar 饱满比例：交互鼓起时宽约 1.24x、高超出外胶囊上下沿约 14px
-    var stretch = Math.min(0.22, speed * 0.00020);
-    var wScale = (1.02 + d.scrubLift * 0.22) * (1 + stretch);
-    var hScale = (1.0 + d.scrubLift * 0.26) / (1 + stretch * 0.36);
-    var baseH = Math.max(48, bh - 8);
-    var drawW = d.curW * wScale;
-    var drawH = baseH * hScale;
-    var cx = d.curX + d.curW * 0.5;
-    var cy = bh * 0.5;
-
-    if (window.LiquidGlass && typeof window.LiquidGlass.updateLens === 'function') {
-      window.LiquidGlass.updateLens({
-        cx: cx, cy: cy, w: drawW, h: drawH, alpha: d.liquidAlpha
-      });
-    } else if (d.el) {
-      d.el.style.left = (cx - drawW * 0.5).toFixed(2) + 'px';
-      d.el.style.top = (cy - drawH * 0.5).toFixed(2) + 'px';
-      d.el.style.width = drawW.toFixed(1) + 'px';
-      d.el.style.height = drawH.toFixed(1) + 'px';
-    }
-  }
-
-  function startDropletLoop() {
-    if (tabDrop.rafId) return;
-    tabDrop.lastTs = performance.now();
-    tabDrop.rafId = requestAnimationFrame(stepDroplet);
-  }
-
-  function stepDroplet(ts) {
-    var d = tabDrop;
-    d.rafId = 0;
-    var dt = Math.min(0.032, Math.max(0.004, (ts - d.lastTs) / 1000));
-    d.lastTs = ts;
-
-    var k = d.scrubbing ? 520 : 300;
-    var c = d.scrubbing ? 32 : 21.5;
-    var ax = (d.targetX - d.curX) * k - d.vx * c;
-    d.vx += ax * dt;
-    d.curX += d.vx * dt;
-    d.curW += (d.targetW - d.curW) * Math.min(1, dt * 18);
-
-    var flying = Math.abs(d.targetX - d.curX) > 4 || Math.abs(d.vx) > 55;
-    var targetLift = d.scrubbing ? 1 : (d.pressed ? 0.85 : (flying ? 0.88 : 0));
-    d.scrubLift += (targetLift - d.scrubLift) * Math.min(1, dt * 18);
-
-    // WebGL 水滴淡入迅速（~75ms），融回柔和（~210ms）
-    var targetAlpha = d.liquidOn ? 1 : 0;
-    var alphaRate = d.liquidOn ? 24 : 11;
-    d.liquidAlpha += (targetAlpha - d.liquidAlpha) * Math.min(1, dt * alphaRate);
-    if (!d.liquidOn && d.liquidAlpha < 0.01) d.liquidAlpha = 0;
-    if (d.liquidOn && d.liquidAlpha > 0.992) d.liquidAlpha = 1;
-
-    renderDropletFrame();
-
-    var geomSettled = !d.scrubbing && !d.pressed
-      && Math.abs(d.targetX - d.curX) < 0.25
-      && Math.abs(d.vx) < 1.0
-      && Math.abs(d.targetW - d.curW) < 0.25
-      && d.scrubLift < 0.012;
-
-    if (geomSettled && d.liquidOn && !d.meltTimer) {
-      setLiquidVisible(false, 65);
-    }
-
-    if (geomSettled && !d.liquidOn && d.liquidAlpha === 0) {
-      d.curX = d.targetX;
-      d.curW = d.targetW;
-      d.vx = 0;
-      d.scrubLift = 0;
-      renderDropletFrame();
-      return;
-    }
-    d.rafId = requestAnimationFrame(stepDroplet);
-  }
-
-  function syncTabDroplet(animate) {
-    var d = tabDrop;
-    if (!d.bar || d.scrubbing) return;
-    if (d.bar.offsetWidth <= 0) return;
-    var btn = getActiveTabBtn();
-    if (!btn) return;
-    var tx = btnSlotX(btn);
-    var tw = btn.offsetWidth;
-    if (tw <= 0) return;
-    var moved = Math.abs(tx - d.curX) > 2;
-    d.targetX = tx;
-    d.targetW = tw;
-    placeRestPill(tx, tw);
-    if (window.LiquidGlass) window.LiquidGlass.markDirty();
-    if (!d.ready || !animate) {
-      d.curX = tx;
-      d.curW = tw;
-      d.vx = 0;
-      d.scrubLift = 0;
-      d.liquidAlpha = 0;
-      d.liquidOn = false;
-      d.ready = true;
-      if (d.restPill) { d.restPill.classList.add('ready'); d.restPill.classList.remove('liquid-hide'); }
-      if (d.el) d.el.classList.remove('liquid-on');
-      renderDropletFrame();
-      if (window.LiquidGlass) window.LiquidGlass.refresh();
-      return;
-    }
-    if (moved || d.pressed || d.liquidOn) {
-      setLiquidVisible(true, 0);
-      var dir = tx > d.curX ? 1 : (tx < d.curX ? -1 : 0);
-      if (dir && Math.abs(d.vx) < 130) d.vx += dir * 110;
-      startDropletLoop();
-    }
-  }
-
-  function setDropletHotIdx(idx) {
-    var d = tabDrop;
-    if (d.hotIdx === idx) return;
-    if (d.hotIdx >= 0 && d.btns[d.hotIdx]) d.btns[d.hotIdx].classList.remove('droplet-hot');
-    d.hotIdx = idx;
-    if (idx >= 0 && d.btns[idx]) {
-      d.btns[idx].classList.add('droplet-hot');
-      try { if (navigator.vibrate) navigator.vibrate(7); } catch (e) {}
-    }
-    if (window.LiquidGlass) window.LiquidGlass.markDirty();
-  }
-
   function initTabDroplet() {
+    var lg = window.LiquidGlass;
     var bar = $('tabbar');
-    if (!bar) return;
-    tabDrop.bar = bar;
-    tabDrop.items = $('tabItems');
-    tabDrop.restPill = $('tabRestPill');
-    tabDrop.el = $('tabDroplet');
-    tabDrop.btns = Array.prototype.slice.call(bar.querySelectorAll('.tabbtn'));
-    if (!tabDrop.btns.length) return;
-
-    requestAnimationFrame(function () { syncTabDroplet(false); });
-    window.addEventListener('resize', function () { syncTabDroplet(false); });
-    window.addEventListener('orientationchange', function () {
-      setTimeout(function () { syncTabDroplet(false); }, 120);
-    });
-
-    bar.addEventListener('click', function (e) {
-      if (Date.now() < tabDrop.suppressClickUntil) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-    }, true);
-
-    var downId = null, startX = 0, holdTimer = null, barRect = null, dragged = false;
-
-    function slotIndexFromClientX(cx) {
-      if (!barRect || !tabDrop.btns.length) return 0;
-      var rel = cx - barRect.left;
-      var best = 0, bestDist = Infinity;
-      for (var i = 0; i < tabDrop.btns.length; i++) {
-        var b = tabDrop.btns[i];
-        var center = btnSlotX(b) + b.offsetWidth * 0.5;
-        var dist = Math.abs(rel - center);
-        if (dist < bestDist) { bestDist = dist; best = i; }
-      }
-      return best;
+    if (bar && lg && typeof lg.mountTabBar === 'function') {
+      tabLensApi = lg.mountTabBar(bar, {
+        index: 0,
+        onSelect: activateMobileTab,
+      });
+    } else if (bar) {
+      var fallbackIds = ['tabHome', 'tabRec', 'tabForYou', 'tabWatch', 'tabMe'];
+      fallbackIds.forEach(function (id, idx) {
+        if ($(id)) $(id).addEventListener('click', function () { activateMobileTab(idx); });
+      });
     }
 
-    function updateScrubTarget(cx) {
-      if (!barRect || !tabDrop.btns.length) return;
-      var minX = btnSlotX(tabDrop.btns[0]);
-      var maxX = btnSlotX(tabDrop.btns[tabDrop.btns.length - 1]);
-      var raw = (cx - barRect.left) - tabDrop.curW * 0.5;
-      if (raw < minX) raw = minX + (raw - minX) * 0.22;
-      else if (raw > maxX) raw = maxX + (raw - maxX) * 0.22;
-      tabDrop.targetX = raw;
-      var idx = slotIndexFromClientX(cx);
-      tabDrop.targetW = tabDrop.btns[idx].offsetWidth;
-      setDropletHotIdx(idx);
-      startDropletLoop();
+    // 追剧页 & 「我的」页分段控件统一升级为 GlassSegmented 液态水滴轨道
+    var wTabsEl = $('watchTabs');
+    if (wTabsEl && lg && typeof lg.mountSegmented === 'function') {
+      watchTabsApi = lg.mountSegmented(wTabsEl, { index: 0, onSelect: activateWatchTab });
+    } else {
+      if ($('wTabHist')) $('wTabHist').addEventListener('click', function () { activateWatchTab(0); });
+      if ($('wTabFav')) $('wTabFav').addEventListener('click', function () { activateWatchTab(1); });
+      if ($('wTabFollow')) $('wTabFollow').addEventListener('click', function () { activateWatchTab(2); });
     }
 
-    function enterScrub(e) {
-      if (tabDrop.scrubbing) return;
-      tabDrop.scrubbing = true;
-      if (tabDrop.el) tabDrop.el.classList.add('scrubbing');
-      setLiquidVisible(true, 0);
-      try { bar.setPointerCapture(e.pointerId); } catch (err) {}
-      updateScrubTarget(e.clientX);
+    var wSrcEl = $('wSourceSwitch');
+    if (wSrcEl && lg && typeof lg.mountSegmented === 'function') {
+      watchSrcApi = lg.mountSegmented(wSrcEl, { index: 0, onSelect: activateWatchSrc });
+    } else {
+      if ($('wSrcLocal')) $('wSrcLocal').addEventListener('click', function () { activateWatchSrc(0); });
+      if ($('wSrcHg')) $('wSrcHg').addEventListener('click', function () { activateWatchSrc(1); });
     }
 
-    bar.addEventListener('pointerdown', function (e) {
-      if (bar.offsetWidth <= 0) return;
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
-      downId = e.pointerId;
-      startX = e.clientX;
-      dragged = false;
-      tabDrop.pressed = true;
-      barRect = bar.getBoundingClientRect();
-      if (!tabDrop.ready) syncTabDroplet(false);
-      // 指尖落下的瞬间立即唤起 WebGL 真实折射水滴
-      setLiquidVisible(true, 0);
-      clearTimeout(holdTimer);
-      var snapEvent = { pointerId: e.pointerId, clientX: e.clientX };
-      holdTimer = setTimeout(function () {
-        if (downId === snapEvent.pointerId) enterScrub(snapEvent);
-      }, 145);
-    });
+    var tSegEl = $('meThemeSeg');
+    if (tSegEl && lg && typeof lg.mountSegmented === 'function') {
+      var initMode = themeMode();
+      var initIdx = initMode === 'light' ? 0 : (initMode === 'dark' ? 1 : 2);
+      themeSegApi = lg.mountSegmented(tSegEl, {
+        index: initIdx,
+        onSelect: function (idx) {
+          var modes = ['light', 'dark', 'auto'];
+          setTheme(modes[idx] || 'auto');
+        },
+      });
+    }
 
-    bar.addEventListener('pointermove', function (e) {
-      if (downId !== e.pointerId) return;
-      if (!tabDrop.scrubbing && Math.abs(e.clientX - startX) > 7) {
-        clearTimeout(holdTimer);
-        dragged = true;
-        enterScrub(e);
-      }
-      if (tabDrop.scrubbing) {
-        dragged = true;
-        updateScrubTarget(e.clientX);
-      }
-    });
+    // 全站按钮：表面张力微膨、拖拽拉丝、指尖光晕与核心玻璃胶囊高光边
+    if (lg && typeof lg.initButtons === 'function') {
+      lg.initButtons();
+    }
+  }
 
-    function finishScrub(e, cancelled) {
-      if (downId !== e.pointerId) return;
-      clearTimeout(holdTimer);
-      downId = null;
-      tabDrop.pressed = false;
-      if (!tabDrop.scrubbing) {
-        startDropletLoop();
-        return;
-      }
-      var landIdx = tabDrop.hotIdx >= 0 ? tabDrop.hotIdx : slotIndexFromClientX(e.clientX);
-      var wasDragged = dragged;
-      tabDrop.scrubbing = false;
-      if (tabDrop.el) tabDrop.el.classList.remove('scrubbing');
-      setDropletHotIdx(-1);
-      try { bar.releasePointerCapture(e.pointerId); } catch (err) {}
+  // L3：Apple Regular Liquid Glass 背景明暗自适应（5 点采样 + 进/退非对称迟滞 + 180ms 驻留防抖）
+  var barToneRaf = 0;
+  var lastBarTone = '';
+  var pendingBarTone = '';
+  var barToneDwellTimer = 0;
 
-      var targetBtn = tabDrop.btns[landIdx] || getActiveTabBtn();
-      if (!cancelled && targetBtn) {
-        tabDrop.targetX = btnSlotX(targetBtn);
-        tabDrop.targetW = targetBtn.offsetWidth;
-        placeRestPill(tabDrop.targetX, tabDrop.targetW);
-        startDropletLoop();
-        if (!targetBtn.classList.contains('active')) {
-          targetBtn.click();
-          tabDrop.suppressClickUntil = Date.now() + 260;
-        } else if (wasDragged) {
-          tabDrop.suppressClickUntil = Date.now() + 260;
+  function applyBarTone(tone) {
+    if (tone === lastBarTone) return;
+    lastBarTone = tone;
+    var dock = $('tabBarDock'), edge = $('scrollEdgeBottom');
+    if (dock) dock.setAttribute('data-bar-tone', tone);
+    if (edge) edge.setAttribute('data-bar-tone', tone);
+  }
+
+  function computeBarTone(immediate) {
+    barToneRaf = 0;
+    var dock = $('tabBarDock'), bar = $('tabbar');
+    if (!dock || !bar) return;
+    // 拖动或按压水滴期间锁住明暗，防止折射帧中闪烁
+    if (!immediate && isTabLensBusy()) return;
+    var theme = document.documentElement.getAttribute('data-theme');
+    var nextTone = 'dark';
+    if (theme === 'light') {
+      var rect = bar.getBoundingClientRect();
+      if (rect.width > 60 && rect.height > 24 && typeof document.elementsFromPoint === 'function') {
+        var darkHits = 0;
+        var fracs = [0.14, 0.32, 0.50, 0.68, 0.86];
+        var cy = Math.min(window.innerHeight - 2, Math.max(2, rect.top + rect.height * 0.5));
+        for (var i = 0; i < fracs.length; i++) {
+          var cx = rect.left + rect.width * fracs[i];
+          var stack = document.elementsFromPoint(cx, cy) || [];
+          for (var j = 0; j < stack.length; j++) {
+            var el = stack[j];
+            if (!el || el === dock || (dock.contains && dock.contains(el))) continue;
+            if (el.id === 'scrollEdgeBottom') continue;
+            if (el.closest && el.closest('#player,.modal,#toast')) continue;
+            if (el.closest && el.closest('.tv-hero,.tv-upnext-card,.detail-hero,.poster-wrap,.shelf-poster-wrap,.dcover-wrap')) {
+              darkHits++;
+            }
+            break;
+          }
+        }
+        // 非对称迟滞：进暗需 ≥4/5 覆盖，退暗需 ≤1/5 覆盖，中间 2~3/5 死区保持当前状态防反复抖动
+        if (!lastBarTone || immediate) {
+          nextTone = darkHits >= 3 ? 'dark' : 'light';
+        } else if (lastBarTone === 'light') {
+          nextTone = darkHits >= 4 ? 'dark' : 'light';
+        } else {
+          nextTone = darkHits <= 1 ? 'light' : 'dark';
         }
       } else {
-        syncTabDroplet(true);
+        nextTone = 'light';
       }
     }
+    if (nextTone === lastBarTone) {
+      pendingBarTone = '';
+      clearTimeout(barToneDwellTimer);
+      barToneDwellTimer = 0;
+      return;
+    }
+    if (immediate || theme !== 'light') {
+      pendingBarTone = '';
+      clearTimeout(barToneDwellTimer);
+      barToneDwellTimer = 0;
+      applyBarTone(nextTone);
+      return;
+    }
+    // 180ms 驻留防抖：候选明暗态持续稳定后再平滑切换
+    if (pendingBarTone !== nextTone) {
+      pendingBarTone = nextTone;
+      clearTimeout(barToneDwellTimer);
+      barToneDwellTimer = setTimeout(function () {
+        barToneDwellTimer = 0;
+        var target = pendingBarTone;
+        pendingBarTone = '';
+        if (target && !isTabLensBusy()) applyBarTone(target);
+      }, 180);
+    }
+  }
 
-    bar.addEventListener('pointerup', function (e) { finishScrub(e, false); });
-    bar.addEventListener('pointercancel', function (e) { finishScrub(e, true); });
+  function scheduleBarToneSync(immediate) {
+    if (immediate) {
+      if (barToneRaf) { cancelAnimationFrame(barToneRaf); barToneRaf = 0; }
+      computeBarTone(true);
+      return;
+    }
+    if (barToneRaf) return;
+    barToneRaf = requestAnimationFrame(function () { computeBarTone(false); });
+  }
+
+  function initBarToneSensor() {
+    var appScrollEl = $('appScroll');
+    if (appScrollEl) appScrollEl.addEventListener('scroll', function () { scheduleBarToneSync(false); }, { passive: true });
+    window.addEventListener('scroll', function () { scheduleBarToneSync(false); }, { passive: true });
+    window.addEventListener('resize', function () { scheduleBarToneSync(true); }, { passive: true });
+    if (typeof MutationObserver !== 'undefined') {
+      new MutationObserver(function () { scheduleBarToneSync(true); }).observe(document.documentElement, {
+        attributes: true, attributeFilter: ['data-theme']
+      });
+    }
+    scheduleBarToneSync(true);
   }
 
   bindPlayerEvents();
@@ -6979,12 +7012,12 @@
   bindBackRouting();
   bindTvHero();
   initTabDroplet();
-  if (window.LiquidGlass) window.LiquidGlass.init();
+  initBarToneSensor();
   initVideoEnhance();
   // P2(#4)：启动即探测 HEVC 解码能力，清晰度菜单才能给出「HEVC·本机不支持」标注
   probeHevcCap();
   initTheme();
-  loadRate(); applyRate(); loadAutoNext(); syncFullBtn(); syncDanmakuBtn(); renderAccount(); loadVersion();
+  loadRate(); applyRate(); loadAutoNext(); loadVideoFill(); syncFullBtn(); syncDanmakuBtn(); renderAccount(); loadVersion();
   setInterval(loadHealth, 60 * 1000);
   // PWA：注册 service worker（仅 http(s) 下有效）
   if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
