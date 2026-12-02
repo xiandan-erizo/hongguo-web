@@ -183,3 +183,40 @@ async function appSeriesDetail(rawId, identityOverride) {
         episodes,
     };
 }
+
+// ===== 本地补丁：官网公开播放地址（2026-12 起官网匿名态仅前 N 集公开 v1_ 播放 id） =====
+// 背景：App 详情返回的纯数字 vid 不能用于官网 fallback-play-info（会 400），
+// 但官网详情页的 seriesDetail.vid_list 里保存着前 accessible_episode_cnt 集的不透明 v1_ id，
+// 用它请求 /api/video/protected/fallback-play-info 或直接拼 /video/public/<vid>/360p.mp4 都能拿到 360P 明文。
+// 只读取官网公开页面，不涉及登录态；第 N 集之后官网不公开，因此只能覆盖前几集。
+async function webSeriesDetail(seriesId) {
+    const id = str(seriesId).replace(/^hongguo:/, '');
+    if (!/^[1-9]\d{9,29}$/.test(id)) throw new Error('INVALID_SERIES_ID');
+    const resp = await axios(SITE + '/detail?series_id=' + id, {
+        headers: { 'User-Agent': WEB_UA, 'Accept-Language': 'zh-CN,zh;q=0.9' },
+        timeout: 20000,
+        responseType: 'text',
+    });
+    if (resp.status !== 200) throw new Error('web 详情页 HTTP ' + resp.status);
+    const data = extractAssignedJson(String(resp.data || ''));
+    return (data && data.loaderData && data.loaderData.detail_page && data.loaderData.detail_page.seriesDetail) || null;
+}
+
+// 返回 { vidList: [v1_...], episodeCount, accessible }；vidList 与第 1..N 集一一对应。
+async function webSeriesVidList(seriesId) {
+    const series = await webSeriesDetail(seriesId);
+    if (!series) throw new Error('web 详情页缺少剧集数据');
+    const list = Array.isArray(series.vid_list) ? series.vid_list.map((v) => str(v).trim()).filter((v) => /^v1_[A-Za-z0-9_-]{20,40}$/.test(v)) : [];
+    return {
+        vidList: list,
+        episodeCount: hgPositiveInt(series.episode_cnt),
+        accessible: hgPositiveInt(series.accessible_episode_cnt) || list.length,
+    };
+}
+
+// 官网静态公开地址：只有 360p 存在（实测 720p 为 404）。仅作 fallback-play-info 的兜底。
+function webPublicUrl(vid, quality) {
+    const id = str(vid).trim();
+    const q = /^(360|720|1080)p$/i.test(str(quality)) ? str(quality).toLowerCase() : '360p';
+    return SITE + '/video/public/' + encodeURIComponent(id) + '/' + q + '.mp4';
+}

@@ -90,6 +90,8 @@ const EXPECTED_EXPORTS = [
   "websiteSearch",
   "routerData",
   "resolveStream",
+  "webPlayStream",
+  "webSeriesVidList",
   "prepareHeader",
   "remoteRange",
   "decryptPartial",

@@ -25,6 +25,32 @@ const MODEL_PATH = "/novel/player/multi_video_model/v1/";
 const TAB_HOST = "https://api5-normal-sinfonlineb.fqnovel.com";
 const TAB_PATH = "/reading/bookapi/video_tab/multi_video_model/v1/";
 
+// ── preload 接口（2026-12-01 实测可用，无需签名）──────────────────────────────
+// 上游在 2026-11 关闭了纯 HTTP 签名链路（一律 200 空正文），但 App 启动预热用的
+// /novel/player/multi_video_model/preload/v1 仍然对匿名请求返回完整 video_model
+// （360P–1080P 全档、HEVC + CENC）。这条链路不依赖设备注册/签名，是最稳的取址入口。
+// 参数（query/UA/Referer/body）来自上游 App 的真实请求，实测 4 个 sinfonline 镜像均可用。
+const PRELOAD_HOSTS = [
+  "https://api5-normal-sinfonlineb.fqnovel.com",
+  "https://api5-normal-sinfonlinec.fqnovel.com",
+  "https://api5-normal-lq.fqnovel.com",
+];
+const PRELOAD_PATH = "/novel/player/multi_video_model/preload/v1";
+const PRELOAD_QUERY =
+  "klink_egdi=AAI29o4dI-eMiO73_SRSbZ_0By1v3fUSriNeu8-L951MoXhWT88pzj5B&iid=3788260546453235&device_id=538083340353620&ac=wifi&channel=oppo_8662_64&aid=8662&app_name=novelread&version_code=71532&version_name=7.1.5.32&device_platform=android&os=android&ssmix=a&device_type=SM-N9860&device_brand=Samsung&language=zh&os_api=28&os_version=9&manifest_version_code=71532&resolution=900*1600&dpi=320&update_version_code=71532&host_abi=arm64-v8a&dragon_device_type=pad&pv_player=71532&compliance_status=0&need_personal_recommend=1&player_so_load=1&is_android_pad_screen=0";
+const PRELOAD_UA =
+  "com.phoenix.read/71532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)";
+const PRELOAD_BIZ_PARAM = {
+  detail_page_version: 0,
+  device_level: 3,
+  disable_digg_stat: false,
+  need_all_video_definition: true,
+  need_mp4_align: false,
+  use_os_player: false,
+  use_server_dns: false,
+  video_platform: 1024,
+};
+
 // ── V5 签名取址（2026-11-16 上游启用；旧 x-argus/x-ladon 已被判伪造，回 200 空正文）──
 // 参考 jackotom/hongguo-drama 7.5 与 N3urda/hongguoTV / drpys：POST player/v1，
 // 每发用 SM3 + x-helios/x-medusa/x-ss-stub 签名，设备档改用 PGT-AN10 / Android 12 / 7.4.3.32。
@@ -246,7 +272,7 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       register,
     });
 
-  const stats = { requests: 0, ok: 0, empty: 0, signed: 0, failed: 0, rotated: 0, lastError: "", lastErrorAt: 0, registered: 0, invalidated: 0 };
+  const stats = { requests: 0, ok: 0, empty: 0, signed: 0, failed: 0, rotated: 0, lastError: "", lastErrorAt: 0, registered: 0, invalidated: 0, preloadOk: 0, preloadFailed: 0, lastPreloadError: "" };
   // 空响应后的全局冷却截止时间（见 EMPTY_COOLDOWN）。
   let quietUntil = 0;
   // 播放取址用的「一次性设备身份」（含 cdid）。60 秒内复用，避免每发都注册把注册接口打成风控。
@@ -552,6 +578,55 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
     return parseTabModel(text, epId);
   }
 
+  // preload 取址：无需签名，直接拿到完整 video_model（含 CENC 密钥信息）。
+  // 失败（HTTP 非 200 / 空正文 / 结构不符）时抛错，由 runFetch 继续走 SDK / 旧签名链。
+  async function preloadFetch(epId) {
+    if (String(process.env.HONGGUO_PRELOAD || "1") === "0") throw new Error("preload 已禁用");
+    const id = String(epId);
+    if (!/^[1-9]\d{9,29}$/.test(id)) throw new Error("preload 只支持纯数字分集 id");
+    const body = JSON.stringify({
+      biz_param: PRELOAD_BIZ_PARAM,
+      dr_scene: "preload",
+      mixed_video_id_map: { 1004: [id] },
+    });
+    let lastError = null;
+    for (const host of PRELOAD_HOSTS) {
+      stats.requests += 1;
+      try {
+        const resp = await axios.request({
+          url: host + PRELOAD_PATH + "?" + PRELOAD_QUERY,
+          method: "post",
+          headers: {
+            "User-Agent": PRELOAD_UA,
+            Referer: "https://novelquickapp.com/",
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          data: body,
+          timeout: MODEL_TIMEOUT,
+          responseType: "text",
+          maxBodyLength: Infinity,
+          maxContentLength: Infinity,
+          validateStatus: () => true,
+        });
+        if (resp.status !== 200) {
+          lastError = new Error("preload HTTP " + resp.status);
+          continue;
+        }
+        const text = typeof resp.data === "string" ? resp.data : JSON.stringify(resp.data || {});
+        if (!text.trim()) {
+          lastError = new Error("preload 空响应");
+          continue;
+        }
+        stats.preloadOk = (stats.preloadOk || 0) + 1;
+        return parseModel(text, id);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error("preload 取址失败");
+  }
+
   async function requestModelUnsigned(epId, options = {}) {
     const id = await getPlainIdentity(Boolean(options.freshIdentity));
     const ts = Math.floor(Date.now() / 1000);
@@ -612,7 +687,20 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
   async function runFetch(key, options = {}) {
     const unsigned = String(process.env.HONGGUO_OFFICIAL_UNSIGNED || "") === "1";
     let lastError = null;
-    // 1) 首选 SDK v5 通道：能拿 1080P/720P 全档与 CENC 密钥。失败（含未安装 Python）时继续走旧链。
+    // 0) 首选 preload 通道：无需签名/设备注册，直接返回完整 video_model（全档 HEVC + CENC）。
+    //    2026-12-01 起这是唯一稳定可用的取址入口，失败才继续 SDK / 旧签名链。
+    try {
+      const model = await preloadFetch(key);
+      quietUntil = 0;
+      remember(key, { time: Date.now(), value: model });
+      stats.ok += 1;
+      return model;
+    } catch (error) {
+      lastError = error;
+      stats.preloadFailed = (stats.preloadFailed || 0) + 1;
+      stats.lastPreloadError = String((error && error.message) || error).slice(0, 300);
+    }
+    // 1) SDK v5 通道：能拿 1080P/720P 全档与 CENC 密钥。失败（含未安装 Python）时继续走旧链。
     // 注意：旧链的「空正文冷却」不影响 SDK 通道——冷却只说明纯 HTTP 签名已失效，SDK 仍可能成功。
     if (sdkPlayback && sdkPlayback.available) {
       try {

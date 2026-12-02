@@ -20,6 +20,7 @@
     autoNext: true, falseEndRecovered: false, lastPos: 0,
     fallback: null, fallbackLoading: false,
     iosFs: false, // iOS Safari 原生视频全屏中（iPhone 不支持元素级全屏，只能靠 webkit 事件记录）
+    landscapeFs: false, landscapeRot: false, // 横向全屏与 90° CSS 旋转兜底状态
     user: null, favs: [], follows: [],
     // P1(#2)：列表会话内的「上一页 id 签名」，用于识别源忽略 page 参数、反复返回同一批
     lastPageSig: '', searching: false,
@@ -2118,6 +2119,7 @@
   function applyRate() {
     var v = $('video');
     try { v.playbackRate = state.rate; } catch (e) {}
+    syncHlsBuffer();
     var txt = $('reelRateTxt') || $('btnRate');
     if (txt) txt.textContent = rateLabel(state.rate);
     var btn = $('btnRate');
@@ -2544,10 +2546,32 @@
   // 会被 iOS 原生 AVPlayer 接管，导致无法上下滑切集、自定义选集与操作栏全部消失。
   // 因此无元素全屏能力的设备改走「沉浸清屏全屏（webFs）」：立刻隐藏四周浮层、保持 1:1 上下滑切集，
   // 轻触画面可随时唤出控制栏与「退出全屏」。桌面/安卓/iPad 仍走标准元素全屏并保留全部滑动手势。
+  var landFallbackLock = false;
+  function isLandscapeRot() { return !!state.landscapeRot; }
   function isFullscreen() {
-    return !!(document.fullscreenElement || document.webkitFullscreenElement || state.iosFs || state.webFs);
+    return !!(document.fullscreenElement || document.webkitFullscreenElement || state.iosFs || state.webFs || state.landscapeFs);
   }
-  function enterWebFullscreen() {
+  function syncLandscapeLayout() {
+    var stage = fsBox();
+    var p = $('player');
+    var vw = (p && p.clientWidth) || window.innerWidth || document.documentElement.clientWidth || 0;
+    var vh = (p && p.clientHeight) || window.innerHeight || document.documentElement.clientHeight || 0;
+    var wantRot = !!(state.landscapeFs && vw > 0 && vh > 0 && vw <= vh);
+    state.landscapeRot = wantRot;
+    if (stage) {
+      stage.classList.toggle('landscape-fs', !!state.landscapeFs);
+      stage.classList.toggle('landscape-rot', wantRot);
+      if (wantRot) {
+        stage.style.setProperty('--ls-w', vh + 'px');
+        stage.style.setProperty('--ls-h', vw + 'px');
+      } else {
+        stage.style.removeProperty('--ls-w');
+        stage.style.removeProperty('--ls-h');
+      }
+    }
+    if (document.body) document.body.classList.toggle('player-landscape-rot', wantRot);
+  }
+  function enterWebFullscreen(silent) {
     state.webFs = true;
     var box = fsBox();
     if (box) box.classList.add('web-fs');
@@ -2555,7 +2579,7 @@
     // 进入沉浸清屏时立刻隐去四周浮层，无需傻等 3 秒
     if (fsIdleTimer) { clearTimeout(fsIdleTimer); fsIdleTimer = null; }
     if (box) box.classList.add('fs-idle');
-    toast('清屏全屏 · 轻触屏幕唤出控制');
+    if (!silent) toast('清屏全屏 · 轻触屏幕唤出控制');
   }
   function exitWebFullscreen() {
     if (!state.webFs) return;
@@ -2563,6 +2587,93 @@
     var box = fsBox();
     if (box) box.classList.remove('web-fs');
     syncFullBtn();
+  }
+  function engageLandscapeCssFallback() {
+    state.webFs = true;
+    var box = fsBox();
+    if (box) box.classList.add('web-fs');
+    syncLandscapeLayout();
+    syncFullBtn();
+    toast('横向全屏 · 轻触屏幕唤出控制');
+  }
+  function enterLandscapeFullscreen() {
+    closeQualityMenu();
+    closeMoreSheet();
+    closeEpSheet();
+    var box = fsBox() || $('player');
+    state.landscapeFs = true;
+    var canReq = !!(box && (box.requestFullscreen || box.webkitRequestFullscreen));
+    if (!canReq) {
+      engageLandscapeCssFallback();
+      return;
+    }
+    var lockOrientation = function () {
+      try {
+        if (screen.orientation && typeof screen.orientation.lock === 'function') {
+          return Promise.resolve(screen.orientation.lock('landscape'));
+        }
+      } catch (e) {}
+      return Promise.reject(new Error('no_lock'));
+    };
+    var fallbackIfPortrait = function () {
+      if (!state.landscapeFs) return;
+      var w = window.innerWidth || 0, h = window.innerHeight || 0;
+      if (w <= h) {
+        // 浏览器拒绝/不支持横屏锁且仍为竖屏时：退出元素全屏层，改为 90° CSS 横屏铺满
+        if (document.fullscreenElement || document.webkitFullscreenElement) {
+          landFallbackLock = true;
+          try {
+            var pExit = (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+            if (pExit && pExit.catch) pExit.catch(function () {});
+          } catch (e) {}
+        }
+        engageLandscapeCssFallback();
+      } else {
+        syncLandscapeLayout();
+        syncFullBtn();
+        toast('横向全屏 · 轻触屏幕唤出控制');
+      }
+    };
+    if (box.requestFullscreen) {
+      box.requestFullscreen().then(function () {
+        return lockOrientation().then(function () {
+          syncLandscapeLayout();
+          syncFullBtn();
+          toast('横向全屏 · 轻触屏幕唤出控制');
+        }, fallbackIfPortrait);
+      }).catch(function () {
+        engageLandscapeCssFallback();
+      });
+      return;
+    }
+    try {
+      box.webkitRequestFullscreen();
+      lockOrientation().then(function () {
+        syncLandscapeLayout();
+        syncFullBtn();
+        toast('横向全屏 · 轻触屏幕唤出控制');
+      }, fallbackIfPortrait);
+    } catch (e) {
+      engageLandscapeCssFallback();
+    }
+  }
+  function exitLandscapeFullscreen(silent) {
+    if (!state.landscapeFs && !state.landscapeRot) return;
+    state.landscapeFs = false;
+    state.landscapeRot = false;
+    syncLandscapeLayout();
+    try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e) {}
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      try { (document.exitFullscreen || document.webkitExitFullscreen || function () {}).call(document); } catch (e) {}
+    } else if (state.webFs) {
+      exitWebFullscreen();
+    }
+    syncFullBtn();
+    if (!silent) toast('已退出横屏');
+  }
+  function toggleLandscapeFullscreen() {
+    if (state.landscapeFs) exitLandscapeFullscreen();
+    else enterLandscapeFullscreen();
   }
   function canIosNativeFullscreen() {
     var ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
@@ -2613,6 +2724,7 @@
   function toggleFullscreen() {
     var box = document.querySelector('.player-inner') || $('player');
     var v = $('video');
+    if (state.landscapeFs) { exitLandscapeFullscreen(); return; }
     if (state.webFs) { exitWebFullscreen(); return; }
     if (state.iosFs) { try { v.webkitExitFullscreen(); } catch (e) {} return; }
     if (document.fullscreenElement || document.webkitFullscreenElement) {
@@ -2646,18 +2758,34 @@
     var box = fsBox(); if (box) box.classList.remove('fs-idle');
   }
   function syncFullBtn() {
+    syncLandscapeLayout();
     var fs = isFullscreen();
+    var land = !!state.landscapeFs;
     var b = $('btnFull');
     if (b) {
       var lbl = b.querySelector('.ps-tile-txt') || b;
       lbl.textContent = fs ? '退出清屏' : '清屏全屏';
-      b.classList.toggle('on', fs);
+      b.classList.toggle('on', fs && !land);
     }
     var tb = $('btnTopFull');
     if (tb) {
-      tb.classList.toggle('on', fs);
-      tb.setAttribute('aria-label', fs ? '退出清屏' : '清屏全屏');
-      tb.title = fs ? '退出清屏（Esc / F）' : '清屏全屏（快捷键 F）';
+      tb.classList.toggle('on', fs && !land);
+      tb.setAttribute('aria-label', fs ? '退出全屏' : '清屏全屏');
+      tb.title = fs ? '退出全屏（Esc / F）' : '清屏全屏（快捷键 F）';
+    }
+    var tlb = $('btnTopLandscape');
+    if (tlb) {
+      tlb.classList.toggle('on', land);
+      tlb.setAttribute('aria-pressed', land ? 'true' : 'false');
+      tlb.setAttribute('aria-label', land ? '退出横屏' : '横向全屏');
+      tlb.title = land ? '退出横屏（Esc / L）' : '横向全屏（快捷键 L）';
+    }
+    var plb = $('btnLandscapeFs');
+    if (plb) {
+      plb.classList.toggle('on', land);
+      plb.setAttribute('aria-pressed', land ? 'true' : 'false');
+      var plbl = plb.querySelector('.ps-tile-txt');
+      if (plbl) plbl.textContent = land ? '退出横屏' : '横向全屏';
     }
     var iosBtn = $('btnIosNativeFs');
     if (iosBtn) {
@@ -2936,6 +3064,29 @@
   }
 
 
+  // 倍速播放时按倍速放大 hls.js 的前向缓冲：默认 30 秒是「媒体秒」，2× 只有 15 秒墙钟，
+  // 弱服务器/低速网络下稍慢就会每十几秒断一次。backBufferLength 限制回看缓冲，避免长剧集占满内存。
+  function hlsBufferConfig(rate) {
+    var r = (typeof rate === 'number' && rate > 1) ? rate : 1;
+    var len = Math.min(120, Math.round(30 * r));
+    return {
+      maxBufferLength: len,
+      maxMaxBufferLength: Math.min(600, len * 4),
+      maxBufferSize: Math.min(240 * 1024 * 1024, Math.round(60 * 1024 * 1024 * r)),
+      backBufferLength: 30,
+      xhrSetup: function (xhr) { xhr.withCredentials = false; }
+    };
+  }
+  function syncHlsBuffer() {
+    var h = state.hls;
+    if (!h || !h.config) return;
+    var c = hlsBufferConfig(state.rate);
+    h.config.maxBufferLength = c.maxBufferLength;
+    h.config.maxMaxBufferLength = c.maxMaxBufferLength;
+    h.config.maxBufferSize = c.maxBufferSize;
+    h.config.backBufferLength = c.backBufferLength;
+  }
+
   // 把一条 HLS 地址挂到 <video> 上。多码率 master 清单才生成码率档位；服务端转码清单是单码率，
   // 档位仍由 state.qualityOptions（/api/play 给的菜单）决定，这里不覆盖。
   function attachHls(url) {
@@ -2945,10 +3096,7 @@
     // 这期间不能用「临近片尾」判断自动连播，否则刚播到当前已产出的末尾就被当成播完而跳集。
     state.hlsLive = true;
     if (window.Hls && window.Hls.isSupported()) {
-      var hls = new window.Hls({
-        maxBufferLength: 30,
-        xhrSetup: function (xhr) { xhr.withCredentials = false; }
-      });
+      var hls = new window.Hls(hlsBufferConfig(state.rate));
       state.hls = hls;
       hls.loadSource(url); hls.attachMedia(v);
       hls.on(window.Hls.Events.MANIFEST_PARSED, function () {
@@ -3865,8 +4013,22 @@
       fsEl.addEventListener('mousemove', showPlayerUi, { passive: true });
     }
     document.addEventListener('keydown', onPlayerKey);
-    document.addEventListener('fullscreenchange', syncFullBtn);
-    document.addEventListener('webkitfullscreenchange', syncFullBtn);
+    var onNativeFsChange = function () {
+      var hasElFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+      if (!hasElFs) {
+        if (landFallbackLock) { landFallbackLock = false; syncFullBtn(); return; }
+        if (state.landscapeFs && !state.landscapeRot) state.landscapeFs = false;
+        try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch (e) {}
+      }
+      syncFullBtn();
+    };
+    var onLandscapeViewportChange = function () {
+      if (state.landscapeFs) syncLandscapeLayout();
+    };
+    document.addEventListener('fullscreenchange', onNativeFsChange);
+    document.addEventListener('webkitfullscreenchange', onNativeFsChange);
+    window.addEventListener('resize', onLandscapeViewportChange, { passive: true });
+    window.addEventListener('orientationchange', onLandscapeViewportChange, { passive: true });
     // iOS 原生视频全屏没有 fullscreenchange，只能靠这组 webkit 事件同步按钮与 state
     v.addEventListener('webkitbeginfullscreen', function () { state.iosFs = true; syncFullBtn(); });
     v.addEventListener('webkitendfullscreen', function () { state.iosFs = false; syncFullBtn(); });
@@ -3888,7 +4050,8 @@
       if ($('epSheet') && !$('epSheet').classList.contains('hidden')) { closeEpSheet(); return; }
       closeQualityMenu();
       // 正常浏览器 Esc 会自己退出元素全屏；PWA / iframe 里不一定，这里补一刀保证退得掉。
-      if (isFullscreen()) toggleFullscreen();
+      if (state.landscapeFs) exitLandscapeFullscreen();
+      else if (isFullscreen()) toggleFullscreen();
       else closePlayer();
       return;
     }
@@ -3916,6 +4079,8 @@
       v.muted = !v.muted; syncReelMuteBtn(); toast(v.muted ? '已静音' : '取消静音');
     } else if (k === 'f' || k === 'F') {
       e.preventDefault(); toggleFullscreen();
+    } else if (k === 'l' || k === 'L') {
+      e.preventDefault(); toggleLandscapeFullscreen();
     } else if (k === 'i' || k === 'I') {
       e.preventDefault(); togglePip();
     } else if (k === 'd' || k === 'D') {
@@ -4156,6 +4321,7 @@
     var wasOpen = !$('player').classList.contains('hidden');
     // 先退全屏与画中画小窗
     exitPipIfActive();
+    if (state.landscapeFs) exitLandscapeFullscreen(true);
     if (state.webFs) exitWebFullscreen();
     if (document.fullscreenElement || document.webkitFullscreenElement) (document.exitFullscreen || document.webkitExitFullscreen || function () {}).call(document);
     var v = $('video');
@@ -4698,6 +4864,10 @@
       var idx = state.epIdx || 0;
       return { idx: idx, len: eps.length, hasPrev: idx > 0, hasNext: idx < eps.length - 1 };
     }
+    function touchPt(t) {
+      // 横屏 90° 顺时针旋转期间把物理视口坐标映射到旋转后的视觉坐标系（+X 对应 +Y，+Y 对应 -X）
+      return isLandscapeRot() ? { x: t.clientY, y: -t.clientX } : { x: t.clientX, y: t.clientY };
+    }
 
     stage.addEventListener('touchstart', function (e) {
       tWasFsIdle = stage.classList.contains('fs-idle');
@@ -4734,13 +4904,18 @@
       tSeekingH = false;
       tBoosted = false;
       tWarmedDir = 0;
-      tStartX = e.touches[0].clientX;
-      tStartY = e.touches[0].clientY;
+      var rawT = e.touches[0];
+      var pt0 = touchPt(rawT);
+      tStartX = pt0.x;
+      tStartY = pt0.y;
       tLastX = tStartX;
       tLastY = tStartY;
       tPrevY = tStartY;
-      // 保留屏幕左右边缘 28px 给系统侧滑返回手势，避免横滑快进抢占返回手势
-      tEdgeZone = tStartX < 28 || tStartX > (window.innerWidth - 28);
+      // 保留屏幕边缘手势区给系统侧滑返回 / 控制中心，避免横滑快进抢占返回手势
+      var vw0 = window.innerWidth || 390, vh0 = window.innerHeight || 844;
+      tEdgeZone = isLandscapeRot()
+        ? (rawT.clientX < 20 || rawT.clientY < 24 || rawT.clientY > (vh0 - 24))
+        : (rawT.clientX < 28 || rawT.clientX > (vw0 - 28));
       tStartAt = Date.now();
       tLastAt = tStartAt;
       tPrevAt = tStartAt;
@@ -4774,7 +4949,8 @@
         return;
       }
       if (tIgnore || !e.touches || e.touches.length !== 1) return;
-      var cx = e.touches[0].clientX, cy = e.touches[0].clientY;
+      var pt = touchPt(e.touches[0]);
+      var cx = pt.x, cy = pt.y;
       var dx = cx - tStartX, dy = cy - tStartY;
       var now = Date.now();
       tLastX = cx;
@@ -4801,7 +4977,8 @@
       if (tSeekingH) {
         e.preventDefault();
         var span = Math.min(tScrubDur, Math.max(45, tScrubDur * 0.45));
-        var delta = (dx / Math.max(240, window.innerWidth || 390)) * span;
+        var scrubW = Math.max(240, isLandscapeRot() ? (stage.clientWidth || window.innerHeight || 720) : (window.innerWidth || 390));
+        var delta = (dx / scrubW) * span;
         tScrubTarget = Math.max(0, Math.min(tScrubDur - 0.2, tScrubBase + delta));
         var dSec = Math.round(tScrubTarget - tScrubBase);
         var hud = $('reelScrubHud');
@@ -4994,8 +5171,12 @@
     var seekTrack = $('reelSeekTrack');
     var seekBubble = $('reelSeekTime');
     if (seekWrap && seekTrack) {
-      function pctFromClientX(x) {
+      function pctFromClientPos(x, y) {
         var r = seekTrack.getBoundingClientRect();
+        if (isLandscapeRot()) {
+          if (!r.height) return 0;
+          return Math.max(0, Math.min(1, (y - r.top) / r.height));
+        }
         if (!r.width) return 0;
         return Math.max(0, Math.min(1, (x - r.left) / r.width));
       }
@@ -5026,13 +5207,13 @@
         if (!e.touches || !e.touches.length) return;
         reelSeeking = true;
         seekWrap.classList.add('seeking');
-        paintSeek(pctFromClientX(e.touches[0].clientX));
+        paintSeek(pctFromClientPos(e.touches[0].clientX, e.touches[0].clientY));
       }, { passive: true });
       seekWrap.addEventListener('touchmove', function (e) {
         e.stopPropagation();
         if (!reelSeeking || !e.touches || !e.touches.length) return;
         e.preventDefault();
-        paintSeek(pctFromClientX(e.touches[0].clientX));
+        paintSeek(pctFromClientPos(e.touches[0].clientX, e.touches[0].clientY));
       }, { passive: false });
       seekWrap.addEventListener('touchend', function (e) { e.stopPropagation(); commitSeek(); }, { passive: true });
       seekWrap.addEventListener('touchcancel', function (e) { e.stopPropagation(); commitSeek(); }, { passive: true });
@@ -5041,8 +5222,8 @@
         e.stopPropagation();
         reelSeeking = true;
         seekWrap.classList.add('seeking');
-        paintSeek(pctFromClientX(e.clientX));
-        var onMove = function (ev) { if (reelSeeking) paintSeek(pctFromClientX(ev.clientX)); };
+        paintSeek(pctFromClientPos(e.clientX, e.clientY));
+        var onMove = function (ev) { if (reelSeeking) paintSeek(pctFromClientPos(ev.clientX, ev.clientY)); };
         var onUp = function () {
           document.removeEventListener('mousemove', onMove);
           document.removeEventListener('mouseup', onUp);
@@ -6307,6 +6488,8 @@
     if ((!w || !w.contains(e.target)) && (!m || !m.contains(e.target))) closeQualityMenu();
   });
   $('btnFull').addEventListener('click', function () { closeMoreSheet(); toggleFullscreen(); });
+  if ($('btnTopLandscape')) $('btnTopLandscape').addEventListener('click', toggleLandscapeFullscreen);
+  if ($('btnLandscapeFs')) $('btnLandscapeFs').addEventListener('click', function () { closeMoreSheet(); toggleLandscapeFullscreen(); });
   if ($('btnTopFull')) $('btnTopFull').addEventListener('click', toggleFullscreen);
   if ($('btnReelFill')) $('btnReelFill').addEventListener('click', function () { setVideoFill(!state.videoFill, true); });
   if ($('btnIosNativeFs')) $('btnIosNativeFs').addEventListener('click', function () { closeMoreSheet(); enterIosNativeFullscreen(); });

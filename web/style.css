@@ -4189,11 +4189,11 @@ html[data-theme="light"] .me-logout-btn{
   object-fit:cover !important;
 }
 
-/* 2. 双态 SF-Symbol SVG 切换通用规则（收藏/弹幕/静音/顶栏清屏） */
-:is(#btnReelFav,#btnReelDanmaku,#btnTopFull,#btnReelMute) .ico-on{display:none}
-:is(#btnReelFav,#btnReelDanmaku,#btnTopFull,#btnReelMute) .ico-idle{display:block}
-:is(#btnReelFav,#btnReelDanmaku,#btnTopFull,#btnReelMute).on .ico-on{display:block}
-:is(#btnReelFav,#btnReelDanmaku,#btnTopFull,#btnReelMute).on .ico-idle{display:none}
+/* 2. 双态 SF-Symbol SVG 切换通用规则（收藏/弹幕/静音/顶栏清屏/顶栏横屏） */
+:is(#btnReelFav,#btnReelDanmaku,#btnTopFull,#btnTopLandscape,#btnReelMute) .ico-on{display:none}
+:is(#btnReelFav,#btnReelDanmaku,#btnTopFull,#btnTopLandscape,#btnReelMute) .ico-idle{display:block}
+:is(#btnReelFav,#btnReelDanmaku,#btnTopFull,#btnTopLandscape,#btnReelMute).on .ico-on{display:block}
+:is(#btnReelFav,#btnReelDanmaku,#btnTopFull,#btnTopLandscape,#btnReelMute).on .ico-idle{display:none}
 
 /* 3. 顶部液态玻璃操作栏（返回 / 清晰度 / 一键清屏全屏 / 更多设置） */
 .reel-top{
@@ -4217,7 +4217,7 @@ html[data-theme="light"] .me-logout-btn{
   transition:background .18s ease,border-color .18s ease;
 }
 .reel-icon-btn svg{position:relative;z-index:1;display:block;pointer-events:none}
-.reel-fs-btn.on{
+.reel-fs-btn.on,.reel-land-btn.on{
   background:rgba(255,255,255,.24) !important;
   border-color:rgba(255,255,255,.46) !important;
 }
@@ -4635,4 +4635,134 @@ body.player-open .toast{
   .reel-backdrop .reel-bg-poster{
     opacity:.92;
   }
+}
+
+/* =========================================================================
+   v40 — 横向全屏（landscape-fs 原生横屏 + landscape-rot 90° CSS 旋转全屏兜底）
+   ========================================================================= */
+/* 横屏下解除桌面竖屏 9:16 宽度限制，让 16:9 / 21:9 横屏视频铺满全宽 */
+.reel-stage.landscape-fs .reel-slide #video,
+.reel-stage.landscape-fs .reel-slide .enhance-canvas,
+.reel-stage.landscape-fs .reel-bg-poster{
+  width:100% !important;
+  max-width:none !important;
+  height:100% !important;
+}
+.reel-stage.landscape-fs .phint{display:none}
+.reel-stage.landscape-fs .ep-sheet,
+.reel-stage.landscape-fs .more-sheet{
+  max-height:86% !important;
+  max-width:580px;
+  margin:0 auto;
+}
+
+/* 竖屏锁定 / iOS Safari & PWA 无原生横屏锁时：顺时针旋转 90° 铺满整块物理屏幕 */
+body.player-landscape-rot .reel-player{
+  background:#000 !important;
+  padding:0 !important;
+}
+.reel-stage.landscape-rot{
+  position:fixed !important;
+  left:50% !important;
+  top:50% !important;
+  width:var(--ls-w,100dvh) !important;
+  height:var(--ls-h,100vw) !important;
+  max-width:none !important;
+  max-height:none !important;
+  transform:translate(-50%,-50%) rotate(90deg) !important;
+  transform-origin:center center !important;
+  z-index:60 !important;
+}
+/* 旋转 90° 后的安全区映射：物理顶部(灵动岛)=局部左侧，物理底部(Home条)=局部右侧 */
+.reel-stage.landscape-rot .reel-top{
+  padding:10px max(14px,env(safe-area-inset-bottom,0px)) 14px max(14px,env(safe-area-inset-top,0px)) !important;
+}
+.reel-stage.landscape-rot .reel-speed-pill{
+  top:52px !important;
+}
+.reel-stage.landscape-rot .reel-rail{
+  right:max(12px,env(safe-area-inset-bottom,0px)) !important;
+  bottom:70px !important;
+  gap:8px !important;
+}
+.reel-stage.landscape-rot .rail-nav{display:none !important}
+.reel-stage.landscape-rot .rail-btn .rail-ico{
+  width:36px !important;
+  height:36px !important;
+}
+.reel-stage.landscape-rot .rail-txt{
+  font-size:10px !important;
+}
+.reel-stage.landscape-rot .reel-bottom{
+  padding:18px 0 8px !important;
+}
+.reel-stage.landscape-rot .reel-meta{
+  padding:0 max(68px,calc(56px + env(safe-area-inset-bottom,0px))) 4px max(14px,env(safe-area-inset-top,0px)) !important;
+}
+.reel-stage.landscape-rot .reel-sub{display:none !important}
+.reel-stage.landscape-rot .reel-ep-bar.reel-ep-strip{
+  margin:0 max(14px,env(safe-area-inset-bottom,0px)) 5px max(14px,env(safe-area-inset-top,0px)) !important;
+  padding:6px 12px !important;
+  font-size:12px !important;
+}
+.reel-stage.landscape-rot .reel-seek-wrap{
+  padding:5px max(14px,env(safe-area-inset-bottom,0px)) 4px max(14px,env(safe-area-inset-top,0px)) !important;
+}
+.reel-stage.landscape-rot .reel-seek-wrap .reel-time{
+  display:inline-block !important;
+}
+.reel-stage.landscape-rot .reel-seek-track{border-radius:999px !important}
+.reel-stage.landscape-rot .ep-sheet,
+.reel-stage.landscape-rot .more-sheet{
+  padding-left:max(18px,env(safe-area-inset-top,0px)) !important;
+  padding-right:max(18px,env(safe-area-inset-bottom,0px)) !important;
+  padding-bottom:16px !important;
+}
+/* 旋转横屏下 Toast 同步旋转 90° 居中置于屏幕下方进度条上方 */
+body.player-landscape-rot .toast{
+  left:74px !important;
+  top:50% !important;
+  bottom:auto !important;
+  max-width:72dvh !important;
+  transform:translate(-50%,-50%) rotate(90deg) !important;
+}
+
+/* 原生横屏手机（如 Android orientation.lock('landscape') 后视口高度 <= 520px）：同步紧凑化浮层避免遮挡 */
+@media (max-height:520px) and (orientation:landscape){
+  .reel-stage.landscape-fs:not(.landscape-rot) .reel-top{
+    padding:10px max(14px,env(safe-area-inset-right,0px)) 14px max(14px,env(safe-area-inset-left,0px)) !important;
+  }
+  .reel-stage.landscape-fs:not(.landscape-rot) .reel-speed-pill{
+    top:52px !important;
+  }
+  .reel-stage.landscape-fs:not(.landscape-rot) .reel-rail{
+    right:max(12px,env(safe-area-inset-right,0px)) !important;
+    bottom:70px !important;
+    gap:8px !important;
+  }
+  .reel-stage.landscape-fs:not(.landscape-rot) .rail-nav{display:none !important}
+  .reel-stage.landscape-fs:not(.landscape-rot) .rail-btn .rail-ico{
+    width:36px !important;
+    height:36px !important;
+  }
+  .reel-stage.landscape-fs:not(.landscape-rot) .rail-txt{font-size:10px !important}
+  .reel-stage.landscape-fs:not(.landscape-rot) .reel-bottom{
+    padding:18px 0 calc(6px + env(safe-area-inset-bottom,0px)) !important;
+  }
+  .reel-stage.landscape-fs:not(.landscape-rot) .reel-meta{
+    padding:0 max(68px,calc(56px + env(safe-area-inset-right,0px))) 4px max(14px,env(safe-area-inset-left,0px)) !important;
+  }
+  .reel-stage.landscape-fs:not(.landscape-rot) .reel-sub{display:none !important}
+  .reel-stage.landscape-fs:not(.landscape-rot) .reel-ep-bar.reel-ep-strip{
+    margin:0 max(14px,env(safe-area-inset-right,0px)) 5px max(14px,env(safe-area-inset-left,0px)) !important;
+    padding:6px 12px !important;
+    font-size:12px !important;
+  }
+  .reel-stage.landscape-fs:not(.landscape-rot) .reel-seek-wrap{
+    padding:5px max(14px,env(safe-area-inset-right,0px)) 4px max(14px,env(safe-area-inset-left,0px)) !important;
+  }
+  .reel-stage.landscape-fs:not(.landscape-rot) .reel-seek-wrap .reel-time{
+    display:inline-block !important;
+  }
+  .reel-stage.landscape-fs:not(.landscape-rot) .reel-seek-track{border-radius:999px !important}
 }

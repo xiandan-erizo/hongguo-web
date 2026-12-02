@@ -1654,7 +1654,7 @@
     '#wBtnSync', '#wBtnAction',
     '#meBtnRename', '#meBtnSyncHg', '#meBtnUnbindHg', '#meBtnLogout',
     '.menubtn',
-    '#btnClosePlayer', '#btnTopFull', '#btnPlayerMore', '#btnQuality',
+    '#btnClosePlayer', '#btnTopLandscape', '#btnTopFull', '#btnPlayerMore', '#btnQuality',
     '#btnReelEpBar', '#reelSlideCurr .rail-btn .rail-ico'
   ].join(',');
 

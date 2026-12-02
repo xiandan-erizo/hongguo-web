@@ -43,6 +43,8 @@ const VENDOR_EXPORTS = [
   "websiteSearch",
   "routerData",
   "resolveStream",
+  "webPlayStream",
+  "webSeriesVidList",
   "prepareHeader",
   "remoteRange",
   "decryptPartial",
@@ -206,6 +208,59 @@ async function seriesSeasons(rawId) {
   })().finally(() => seriesPending.delete(id));
   seriesPending.set(id, task);
   return task;
+}
+
+// ---- 官网公开播放 id 映射（2026-12）----
+// 官网 fallback-play-info 只认不透明的 v1_ item_id（传纯数字 vid 一律 400 public_fallback_unavailable）。
+// 官网详情页只公开前 accessible_episode_cnt 集（实测 5 集）的 v1_ id，因此这里按「纯数字分集 id -> v1 id」
+// 建缓存，让前几集在官方高清通道失败时可回落官网 360P 明文通道；第 6 集起仍回落 App 通道。
+const WEB_EP_TTL = 30 * 60 * 1000;
+const webEpisodeIds = new Map(); // 纯数字分集 id -> { vid, seriesId, number, at }
+const webSeriesCache = new Map(); // seriesId -> { vidList, at }
+async function rememberWebEpisodes(seriesId, episodes) {
+  try {
+    const key = String(seriesId);
+    let rec = webSeriesCache.get(key);
+    if (!rec || Date.now() - rec.at > WEB_EP_TTL) {
+      const info = await api.webSeriesVidList(key);
+      rec = { vidList: info.vidList, at: Date.now() };
+      webSeriesCache.set(key, rec);
+      while (webSeriesCache.size > 200) webSeriesCache.delete(webSeriesCache.keys().next().value);
+    }
+    rec.vidList.forEach((vid, index) => {
+      const ep = episodes[index];
+      if (ep && ep.id) webEpisodeIds.set(String(ep.id), { vid, seriesId: key, number: index + 1, at: Date.now() });
+    });
+    while (webEpisodeIds.size > 1000) webEpisodeIds.delete(webEpisodeIds.keys().next().value);
+    return rec.vidList.length;
+  } catch {
+    return 0;
+  }
+}
+async function webStreamForEpisode(id, { withHeader = true } = {}) {
+  const rec = webEpisodeIds.get(String(id));
+  if (!rec || !rec.vid) return null;
+  try {
+    const stream = await api.webPlayStream(rec.vid);
+    stream.channel = stream.channel || "web";
+    const prepared = withHeader ? await api.prepareHeader(stream) : null;
+    return { stream, prepared };
+  } catch {
+    // 映射里的 v1 id 可能已随官网改版失效：重取该剧前 N 集再试一次，仍失败则交回原通道。
+    try {
+      const info = await api.webSeriesVidList(rec.seriesId);
+      webSeriesCache.set(rec.seriesId, { vidList: info.vidList, at: Date.now() });
+      const vid = info.vidList[(rec.number || 1) - 1];
+      if (!vid) return null;
+      const stream = await api.webPlayStream(vid);
+      stream.channel = stream.channel || "web";
+      const prepared = withHeader ? await api.prepareHeader(stream) : null;
+      webEpisodeIds.set(String(id), { vid, seriesId: rec.seriesId, number: rec.number, at: Date.now() });
+      return { stream, prepared };
+    } catch {
+      return null;
+    }
+  }
 }
 
 // ---- App 完整分集列表（官网匿名态只公开前 5 集后，改读 App 签名 video_detail） ----
@@ -430,6 +485,8 @@ export const provider = {
       }));
       if (episodes.some((e) => !e.id) || new Set(episodes.map((e) => e.id)).size !== episodes.length)
         throw new Error("分集数据异常");
+      // 后台顺手缓存官网公开的前 N 集 v1_ 播放 id（仅作 360P 兜底用，不阻塞详情首包返回）。
+      void rememberWebEpisodes(String(id), episodes);
       const total = Number(appDetail.episode_count) || episodes.length;
       return {
         id: String(id),
@@ -532,6 +589,9 @@ export const provider = {
     // 上游 CDN 偶发 DNS/TLS 抖动（getaddrinfo EAI_AGAIN、socket hang up 等），
     // 这类错误跟身份/风控无关，立刻重试一次就能救回来，没必要把 502 抛给播放器。
     const resolve = async () => {
+      // 前 N 集有官网公开 v1_ 播放 id 时优先走官网明文 360P 通道（最稳的一条兼容兜底链路）。
+      const direct = await webStreamForEpisode(id);
+      if (direct) return direct;
       const stream = await api.resolveStream(id, "auto");
       const prepared = await api.prepareHeader(stream);
       return { stream, prepared };
@@ -682,7 +742,9 @@ export const provider = {
     const waitCompat = acquire(BREAKERS.compat);
     if (waitCompat) return null;
     try {
-      const stream = await withTimeout(api.resolveStream(String(id), "auto"), timeoutMs, "兼容线路查询超时");
+      const webFallback = await withTimeout(webStreamForEpisode(id, { withHeader: false }), timeoutMs, "兼容线路查询超时").catch(() => null);
+      const stream = (webFallback && webFallback.stream)
+        || await withTimeout(api.resolveStream(String(id), "auto"), timeoutMs, "兼容线路查询超时");
       if (!stream || !/^https?:\/\//i.test(String(stream.url || ""))) {
         releaseProbe(BREAKERS.compat);
         return null;
