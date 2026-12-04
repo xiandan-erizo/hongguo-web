@@ -106,11 +106,18 @@ async function appSeriesSeasons(rawId) {
 // /novel/player/video_detail/v1/ 仍返回完整分集（纯数字 vid），这里复刻上游 openhongguo
 // 的实现：注册匿名设备身份 → 签名 POST → 解析 data.video_data。
 // 只读接口，不涉及解密；播放仍走既有 official / web 通道。
-const HG_VIDEO_DETAIL_API = 'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_detail/v1/';
+const HG_VIDEO_DETAIL_APIS = [
+    'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/',
+    'https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_detail/v1/',
+];
 const HG_VIDEO_DETAIL_BIZ = {
     caller_scene: 'single_col', detail_page_version: 0, from_video_id: '',
     need_all_video_definition: false, need_mp4_align: false, source: 4, video_id_type: 1,
 };
+
+function hgPreserveLargeIds(raw) {
+    return String(raw || '').replace(/("(?:vid|series_id|item_id|video_id)"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"');
+}
 
 async function hgSignedPost(apiUrl, values, bodyText) {
     const khronos = Math.floor(Date.now() / 1000);
@@ -132,7 +139,7 @@ async function hgSignedPost(apiUrl, values, bodyText) {
     const resp = await axios.post(url, bodyText, { headers, timeout: 20000, responseType: 'text', transformResponse: [(value) => value] });
     const text = typeof resp.data === 'string' ? resp.data : JSON.stringify(resp.data);
     let data = null;
-    try { data = JSON.parse(text); } catch { data = null; }
+    try { data = JSON.parse(hgPreserveLargeIds(text)); } catch { data = null; }
     // 空正文 = 身份被风控（与 App 搜索同判据），交给 provider 换身份重试。
     if (resp.status !== 200 || !data) throw new Error('App detail failed: ' + resp.status);
     return data;
@@ -149,7 +156,18 @@ async function appSeriesDetail(rawId, identityOverride) {
         version_code: '73932', version_name: '7.3.9.32',
         manifest_version_code: '73932', update_version_code: '73932', pv_player: '73932',
     };
-    const data = await hgSignedPost(HG_VIDEO_DETAIL_API, device, JSON.stringify({ series_id: id, biz_param: HG_VIDEO_DETAIL_BIZ }));
+    const payload = JSON.stringify({ series_id: id, biz_param: HG_VIDEO_DETAIL_BIZ });
+    let data = null;
+    let lastError = null;
+    for (const endpoint of HG_VIDEO_DETAIL_APIS) {
+        try {
+            data = await hgSignedPost(endpoint, device, payload);
+            break;
+        } catch (error) {
+            lastError = error;
+        }
+    }
+    if (!data) throw lastError || new Error('App detail failed: 200');
     if (Number(data.code) !== 0) throw new Error('DETAIL_REJECTED: ' + (data.message || data.code));
     const videoData = data && data.data && data.data.video_data;
     const rows = Array.isArray(videoData && videoData.video_list) ? videoData.video_list : [];

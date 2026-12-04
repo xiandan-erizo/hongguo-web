@@ -15,7 +15,8 @@
 - 其中 `phone_account/vendor/TTEncrypt.py` 为 MIT 许可的 TTEncrypt 实现，文件头保留原声明。
 - 许可：GPL-3.0-only（TTEncrypt.py 除外，MIT）。
 
-## 3. 前端依赖
+## 3. 服务端与前端依赖
 
+- `openhongguo`（`server/package.json` / `server/openhongguo.mjs`）：`beilunyang/openhongguo` v0.4.1（Apache-2.0），基于 Go WASM 的红果短剧匿名浏览与取址 SDK。
 - `web/vendor/hls.light.min.js`：hls.js 1.5.x（Apache-2.0），文件头保留原版权声明。
 - `web/liquid-glass.js`：移植自 `zakisheriff/Liquid-Glass`（`@zakisheriff/liquid-glass` v4.0.3，MIT），文件头保留原版权声明。

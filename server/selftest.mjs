@@ -1038,6 +1038,83 @@ section("多维分类筛选（filter-catalog）与官方弹幕（danmaku）");
   ok(Math.abs(k60.reduce((a, b) => a + b, 0) - 1) < 1e-9, "锐化卷积核权重和恒等于 1（不改变整体亮度）");
 }
 
+// ------------------------------------------------------------------- openhongguo 适配器
+section("openhongguo 全集分集与高清取址适配器");
+{
+  const os = await import("node:os");
+  const { createOpenhongguo } = await import("./openhongguo.mjs");
+  const sid = "7711684139572792344";
+  const ep1 = "7711686207461149758";
+  const ep4 = "7711686261349551128";
+  let resetCalls = 0;
+  let detailCalls = 0;
+  let playCalls = 0;
+  const mockClient = {
+    async resetDevice() {
+      resetCalls += 1;
+    },
+    async getSeriesBatch([id]) {
+      detailCalls += 1;
+      if (detailCalls === 1) throw Object.assign(new Error("rejected"), { code: "DEVICE_REJECTED" });
+      if (id === "7711684139572792399") {
+        return [{
+          series: { id, title: "预览测试", episode_count: 80, cover_url: "https://example.com/a.jpg" },
+          episodes: [{ id: ep1, series_id: id, number: 1, title: "第1集" }],
+        }];
+      }
+      return [{
+        series: { id, title: "测试短剧", description: "简介", episode_count: 2, cover_url: "https://example.com/a.heic" },
+        episodes: [
+          { id: ep4, series_id: id, number: 2, title: "第2集", cover_url: "https://example.com/2.jpg" },
+          { id: ep1, series_id: id, number: 1, title: "第1集", cover_url: "https://example.com/1.jpg" },
+        ],
+      }];
+    },
+    async resolvePlayback(vid) {
+      playCalls += 1;
+      if (vid === "7711686261349551999") {
+        throw Object.assign(new Error("limited"), { code: "ANONYMOUS_LIMITED", retryAfterMs: 30000 });
+      }
+      return {
+        playback: {
+          expires_at: 1800000000,
+          duration_seconds: 95,
+          protected: true,
+          streams: [
+            { definition: "1080p", codec: "bytevc1", width: 1080, height: 1920, bitrate: 1500000, size: 12000000, url: "https://cdn.example/1080.mp4", backup_url: "https://cdn2.example/1080.mp4", protected: true },
+            { definition: "720p", codec: "bytevc1", width: 720, height: 1280, bitrate: 900000, size: 7000000, url: "https://cdn.example/720.m3u8", hls: true, protected: true },
+          ],
+        },
+        contentKey: { key: "0123456789abcdef0123456789abcdef" },
+      };
+    },
+  };
+  const oh = createOpenhongguo({
+    enabled: true,
+    profilePath: path.join(os.tmpdir(), "hg-selftest-openhongguo-" + process.pid + ".json"),
+    loadSdk: async () => ({ createClient: async () => mockClient }),
+  });
+  const det = await oh.detail(sid);
+  eq(resetCalls, 1, "openhongguo.detail 在 DEVICE_REJECTED 时重置设备重试一次");
+  eq(det.episodes.length, 2, "openhongguo.detail 返回完整分集");
+  eq(det.episodes[0].id, ep1, "openhongguo.detail 按集号升序排列");
+  eq(det.cover, "https://example.com/1.jpg", "openhongguo.detail 对 .heic 封面自动回退首集封面");
+
+  let partialRejected = false;
+  try { await oh.detail("7711684139572792399"); } catch (e) { partialRejected = /不完整/.test(e.message); }
+  ok(partialRejected, "openhongguo.detail 拒绝不完整的预览分集列表");
+
+  const model = await oh.resolveModel(ep4);
+  eq(model.video_list.length, 1, "openhongguo.resolveModel 过滤 hls/dash 只保留 MP4 直链");
+  eq(model.video_list[0]._contentKeyHex, "0123456789abcdef0123456789abcdef", "openhongguo.resolveModel 携带 32 位 hex 内容密钥");
+  eq(model.video_list[0].video_meta.definition, "1080p", "openhongguo.resolveModel 保留清晰度标签");
+
+  let limitedErr = false;
+  try { await oh.resolveModel("7711686261349551999"); } catch (e) { limitedErr = e.code === "ANONYMOUS_LIMITED"; }
+  ok(limitedErr && !oh.available, "openhongguo 在 ANONYMOUS_LIMITED 后进入冷却");
+  eq(playCalls, 2, "openhongguo 冷却期内不再重复请求");
+}
+
 // ------------------------------------------------------------------- 汇总
 
 console.log("");

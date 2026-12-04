@@ -239,13 +239,13 @@ export function signPlaybackRequest({ epId, identity, ts, ticket, randField, lad
   };
 }
 
-export function createOfficial({ register, deriveContentKey, devices } = {}) {
+export function createOfficial({ register, deriveContentKey, devices, openhongguo } = {}) {
   if (typeof register !== "function" || typeof deriveContentKey !== "function")
     throw new Error("createOfficial 需要 register / deriveContentKey");
 
   const cache = new Map(); // epId -> { time, value } | { time, error }
   // 2026-11-23 起上游把播放授权升级为 SDK 门控：纯 HTTP 签名一律 200 空正文。
-  // 优先用官方 SDK v5 取 model（可拿到 1080P/720P 全档 + CENC 密钥），失败再走旧的签名链。
+  // 优先用 openhongguo（WASM）→ SDK v5（Unicorn）→ preload（带冷却）→ 旧签名链。
   const sdkPlayback = String(process.env.HONGGUO_SDK_PLAYBACK || "1") === "0" ? null : createSdkPlayback();
   const CACHE_MAX = Math.max(16, Number(process.env.HONGGUO_MODEL_CACHE_MAX || 512) || 512);
   // 写入统一走这里：刷新插入顺序 + 超上限时淘汰最旧，避免长期运行内存单调增长。
@@ -272,9 +272,12 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       register,
     });
 
-  const stats = { requests: 0, ok: 0, empty: 0, signed: 0, failed: 0, rotated: 0, lastError: "", lastErrorAt: 0, registered: 0, invalidated: 0, preloadOk: 0, preloadFailed: 0, lastPreloadError: "" };
+  const stats = { requests: 0, ok: 0, empty: 0, signed: 0, failed: 0, rotated: 0, lastError: "", lastErrorAt: 0, registered: 0, invalidated: 0, openhongguoOk: 0, openhongguoFailed: 0, lastOpenhongguoError: "", preloadOk: 0, preloadFailed: 0, lastPreloadError: "" };
   // 空响应后的全局冷却截止时间（见 EMPTY_COOLDOWN）。
   let quietUntil = 0;
+  // preload 全镜像返回空响应后的冷却（10 分钟），避免每集白等 3 次串行超时。
+  const PRELOAD_COOLDOWN = 10 * 60 * 1000;
+  let preloadQuietUntil = 0;
   // 播放取址用的「一次性设备身份」（含 cdid）。60 秒内复用，避免每发都注册把注册接口打成风控。
   let playIdentity = null;
   let playIdentityAt = 0;
@@ -685,22 +688,27 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
   // 并发合并：/api/play 和 /api/stream 常同时要同一集的 model，合并成一次上游请求，
   // 也避免「play 侧超时放弃、stream 侧又看到失败缓存」直接掉到 360P。
   async function runFetch(key, options = {}) {
+    if (!/^[1-9]\d{9,29}$/.test(String(key))) {
+      throw Object.assign(new Error("非纯数字分集 id，跳过官方高清通道"), { code: "NON_NUMERIC_EP" });
+    }
     const unsigned = String(process.env.HONGGUO_OFFICIAL_UNSIGNED || "") === "1";
     let lastError = null;
-    // 0) 首选 preload 通道：无需签名/设备注册，直接返回完整 video_model（全档 HEVC + CENC）。
-    //    2026-12-01 起这是唯一稳定可用的取址入口，失败才继续 SDK / 旧签名链。
-    try {
-      const model = await preloadFetch(key);
-      quietUntil = 0;
-      remember(key, { time: Date.now(), value: model });
-      stats.ok += 1;
-      return model;
-    } catch (error) {
-      lastError = error;
-      stats.preloadFailed = (stats.preloadFailed || 0) + 1;
-      stats.lastPreloadError = String((error && error.message) || error).slice(0, 300);
+    // 0) 首选 openhongguo（Go WASM SDK）：内建匿名设备注册/轮换与签名，<1s 返回全档 HEVC + CENC 密钥。
+    if (openhongguo && openhongguo.available) {
+      try {
+        const model = await openhongguo.resolveModel(key);
+        quietUntil = 0;
+        remember(key, { time: Date.now(), value: model });
+        stats.openhongguoOk = (stats.openhongguoOk || 0) + 1;
+        stats.ok += 1;
+        return model;
+      } catch (error) {
+        lastError = error;
+        stats.openhongguoFailed = (stats.openhongguoFailed || 0) + 1;
+        stats.lastOpenhongguoError = String((error && error.message) || error).slice(0, 300);
+      }
     }
-    // 1) SDK v5 通道：能拿 1080P/720P 全档与 CENC 密钥。失败（含未安装 Python）时继续走旧链。
+    // 1) SDK v5 通道（Python Unicorn）：同样能拿 1080P/720P 全档与 CENC 密钥。
     // 注意：旧链的「空正文冷却」不影响 SDK 通道——冷却只说明纯 HTTP 签名已失效，SDK 仍可能成功。
     if (sdkPlayback && sdkPlayback.available) {
       try {
@@ -714,6 +722,22 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
         stats.sdkFailed = (stats.sdkFailed || 0) + 1;
         stats.lastSdkError = String((error && error.message) || error).slice(0, 300);
         stats.lastSdkErrorAt = Date.now();
+      }
+    }
+    // 2) preload 兜底通道：上游限流返回空正文时冷却 10 分钟，避免每集白等 3 个镜像。
+    if (Date.now() >= preloadQuietUntil) {
+      try {
+        const model = await preloadFetch(key);
+        quietUntil = 0;
+        preloadQuietUntil = 0;
+        remember(key, { time: Date.now(), value: model });
+        stats.ok += 1;
+        return model;
+      } catch (error) {
+        lastError = error;
+        stats.preloadFailed = (stats.preloadFailed || 0) + 1;
+        stats.lastPreloadError = String((error && error.message) || error).slice(0, 300);
+        preloadQuietUntil = Date.now() + PRELOAD_COOLDOWN;
       }
     }
     if (Date.now() < quietUntil) throw new Error("官方通道冷却中（上次空正文，稍后自动恢复）");
@@ -807,7 +831,9 @@ export function createOfficial({ register, deriveContentKey, devices } = {}) {
       const key = nominal + "p";
       const spade = item.spade_a || (item.encrypt_info && item.encrypt_info.spade_a) || "";
       let contentKey = null;
-      if (spade) {
+      if (typeof item._contentKeyHex === "string" && /^[a-f0-9]{32}$/i.test(item._contentKeyHex)) {
+        contentKey = Buffer.from(item._contentKeyHex, "hex");
+      } else if (spade) {
         try {
           contentKey = deriveContentKey(spade);
         } catch {

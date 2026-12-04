@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 import axios from "axios";
 import { fail } from "./errors.mjs";
 import { createOfficial, dataDir } from "./official.mjs";
+import { createOpenhongguo } from "./openhongguo.mjs";
 import { createDeviceStore } from "./device.mjs";
 import { withTimeout } from "./util.mjs";
 import {
@@ -128,8 +129,11 @@ const devices = createDeviceStore({
   register: () => api.registerPlaybackDevice(),
 });
 
+const openhongguo = createOpenhongguo();
+
 const official = createOfficial({
   devices,
+  openhongguo,
   register: () => api.registerPlaybackDevice(),
   deriveContentKey: (value) => api.deriveContentKey(value),
 });
@@ -278,20 +282,51 @@ async function appSeriesDetail(rawId) {
   if (cached && Date.now() - cached.at < DETAIL_TTL) return cached.value;
   if (detailPending.has(id)) return detailPending.get(id);
   const task = (async () => {
+    // 1) 首选 openhongguo（Go WASM SDK）拉取全集纯数字分集，避免官网仅返回前 3–5 集预览。
+    if (openhongguo && openhongguo.stats && openhongguo.stats.enabled) {
+      try {
+        const fromSdk = await openhongguo.detail(id);
+        if (fromSdk && Array.isArray(fromSdk.episodes) && fromSdk.episodes.length) {
+          detailCache.set(id, { at: Date.now(), value: fromSdk });
+          while (detailCache.size > 200) detailCache.delete(detailCache.keys().next().value);
+          return fromSdk;
+        }
+      } catch {
+        /* 失败时继续回退到 App 签名 video_detail/v1 */
+      }
+    }
+    // 2) 回退到 App 签名 POST /novel/player/video_detail/v1/（多镜像 + 轮换节流时一次性新身份兜底）。
     useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
-    const identity = () => ({ ...api.APP_DEVICE, cdid: crypto.randomUUID() });
+    let currentIdentity = () => ({ ...api.APP_DEVICE, cdid: crypto.randomUUID() });
     let value;
-    // 刚注册/轮换的匿名身份偶尔仍被视频接口判为空正文，等一小会儿再换身份重试；
-    // 直接回落官网会只剩前几集，所以这里多给最多 3 次机会（退避 250ms / 600ms）。
     for (let attempt = 0; ; attempt += 1) {
       try {
-        value = await api.appSeriesDetail(id, identity());
+        value = await api.appSeriesDetail(id, currentIdentity());
         break;
       } catch (error) {
         if (!APP_DETAIL_EMPTY.test(String((error && error.message) || "")) || attempt >= 2) throw error;
         const result = await devices.rotate("detail-risk");
-        if (result.rotated && result.identity) useAppIdentity(result.identity);
-        else useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
+        if (result.rotated && result.identity) {
+          useAppIdentity(result.identity);
+          currentIdentity = () => ({ ...api.APP_DEVICE, cdid: crypto.randomUUID() });
+        } else if (result.reason === "throttled") {
+          // 共享设备轮换被 60 秒节流时，单次领一份一次性身份重试，避免原封不动重打已风控设备导致退化到官网 3–5 集预览。
+          try {
+            const fresh = await api.registerPlaybackDevice();
+            if (fresh && fresh.device_id && fresh.iid) {
+              currentIdentity = () => ({
+                ...api.APP_DEVICE,
+                device_id: String(fresh.device_id),
+                iid: String(fresh.iid),
+                cdid: fresh.cdid || crypto.randomUUID(),
+              });
+            }
+          } catch {
+            useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
+          }
+        } else {
+          useAppIdentity(await devices.get({ maxAgeMs: APP_IDENTITY_MAX_AGE }));
+        }
         await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 250 : 600));
       }
     }
@@ -539,7 +574,7 @@ export const provider = {
       api.streamCache.delete(`${id}|auto`);
       api.videoInfoCache.delete(id);
     }
-    if (wanted !== "compat") {
+    if (wanted !== "compat" && /^[1-9]\d{9,29}$/.test(String(id))) {
       const waitOfficial = acquire(BREAKERS.official);
       if (waitOfficial) {
         // 冷却期不再打官方通道：以前每次播放都要先等满 12s 模型超时才回落 360P。
@@ -646,6 +681,7 @@ export const provider = {
   // 所以判定为超时/网络抖动时再等一次，总预算 9s。重试不会重复打上游：
   // official.info 内部按集做了 inflight 合并，第二次只是接着等同一份在途请求。
   async quality(id, timeoutMs = 6000) {
+    if (!/^[1-9]\d{9,29}$/.test(String(id))) return { tiers: [], expire: 0, error: "非纯数字分集 id，仅支持兼容线路" };
     const wait = acquire(BREAKERS.official);
     if (wait) return { tiers: [], expire: 0, error: `上游限流，${wait} 秒后重试` };
     const deadline = Date.now() + 9000;
@@ -692,6 +728,7 @@ export const provider = {
   // 客户端直连播放：返回带上游直链与 CENC 十六进制密钥的全部官方档位；
   // 服务端只拉取极小 JSON 元数据，绝不触碰任何视频字节。
   async directPlay(id, timeoutMs = 30000) {
+    if (!/^[1-9]\d{9,29}$/.test(String(id))) return { tiers: [], expire: 0, error: "非纯数字分集 id，仅支持兼容线路" };
     const wait = acquire(BREAKERS.official);
     if (wait) return { tiers: [], expire: 0, error: `上游限流，${wait} 秒后重试` };
     const totalBudget = Math.max(8000, Number(timeoutMs) || 30000);
@@ -806,6 +843,8 @@ export const provider = {
     }
     cleared.series = seriesCache.size;
     seriesCache.clear();
+    cleared.detail = detailCache.size;
+    detailCache.clear();
     cleared.official = typeof official.clearCache === "function" ? official.clearCache() : 0;
     cleared.recommend = recommendPool ? recommendPool.length : 0;
     recommendPool = null;
@@ -835,6 +874,7 @@ export const provider = {
         qualityRetries: METRICS.qualityRetries,
       },
       official: official.stats,
+      openhongguo: openhongguo.stats,
       breakers: {
         official: breakerSummary(BREAKERS.official),
         compat: breakerSummary(BREAKERS.compat),

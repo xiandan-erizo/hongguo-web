@@ -125,8 +125,11 @@ export function createMonitor({
       .concat(detail.lines && detail.lines[0] ? detail.lines[0].episodes || [] : []);
     const episode = episodes[0];
     if (!episode) throw fail("EMPTY", "探针剧集没有分集");
-    state.probe = { at: Date.now(), vid: String(episode.id), title: detail.title || first.title || "" };
-    return state.probe;
+    const vid = String(episode.id);
+    const nextProbe = { at: Date.now(), vid, title: detail.title || first.title || "" };
+    // 非纯数字（官网 v1_ 预览兜底）不写入 30 分钟缓存，避免探针长期锁死在兼容通道。
+    if (/^[1-9]\d{9,29}$/.test(vid)) state.probe = nextProbe;
+    return nextProbe;
   }
 
   async function run() {

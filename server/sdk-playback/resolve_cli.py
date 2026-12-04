@@ -139,6 +139,25 @@ class SdkSession:
         self.sdk_core = None
         self.token = None
         self.ladon = 0
+        self._last_device_reset = 0
+
+    def _reset_device(self):
+        now = time.time()
+        if now - self._last_device_reset < 300:
+            return False
+        self._last_device_reset = now
+        with cache_lock(self.cache):
+            path = self.cache / "device.json"
+            try:
+                if path.exists() and not path.is_symlink():
+                    path.unlink()
+            except OSError:
+                pass
+            self.context = register(self.cache)
+        self.token = None
+        self.ladon = 0
+        self.sdk_core = None
+        return True
 
     def _init_materials(self):
         if self.context is not None and self.sdk_core is not None:
@@ -225,14 +244,21 @@ class SdkSession:
         try:
             return self._resolve_once(video)
         except Exception:
-            if not reused:
-                raise
-            # 会话 token / ladon 可能过期：重建一次会话再试。
-            self.token = None
-            self.ladon = 0
-            self.sdk_core = None
-            self._bootstrap()
-            return self._resolve_once(video)
+            if reused:
+                # 会话 token / ladon 可能过期：先重建一次会话再试。
+                self.token = None
+                self.ladon = 0
+                self.sdk_core = None
+                try:
+                    self._bootstrap()
+                    return self._resolve_once(video)
+                except Exception:
+                    pass
+            # 缓存设备被风控时轮换一次 device.json（5 分钟节流），避免长期锁死。
+            if self._reset_device():
+                self._bootstrap()
+                return self._resolve_once(video)
+            raise
 
 
 def resolve(video, cache):
